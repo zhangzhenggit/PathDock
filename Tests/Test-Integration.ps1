@@ -1,4 +1,4 @@
-$projectRoot=Split-Path $PSScriptRoot -Parent
+﻿$projectRoot=Split-Path $PSScriptRoot -Parent
 $resultsRoot=Join-Path $projectRoot 'artifacts\test-results'
 [void][IO.Directory]::CreateDirectory($resultsRoot)
 $ErrorActionPreference='Stop'
@@ -82,6 +82,7 @@ try{
     Assert-Test (@(Get-EventSubscriber -SourceIdentifier PowerShell.OnIdle).Count -eq $before) 'Duplicate event subscription'
   }
 }finally{
+  if('PathDockBridgeHost' -as [type]){[PathDockBridgeHost]::Stop()}
   $PROFILE=$originalProfileValue
   $ExecutionContext.InvokeCommand.LocationChangedAction=$originalHook
   if($readLineBefore){Set-Item -Path Function:global:PSConsoleHostReadLine -Value $readLineBefore}

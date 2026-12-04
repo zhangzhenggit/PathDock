@@ -61,6 +61,46 @@ internal sealed class ExplorerReader : IDisposable
         }
         return locations;
     }
+    public bool NavigateActiveTab(IntPtr requestedFrame, string path)
+    {
+        if (requestedFrame == IntPtr.Zero || !DialogFollowNative.IsWindow(requestedFrame)) return false;
+        var activeTab = DialogFollowNative.FindWindowEx(requestedFrame, IntPtr.Zero, "ShellTabWindowClass", null);
+        for (var i = 0; i < (int)((dynamic)windows).Count; i++)
+        {
+            object? window = null, browser = null;
+            IntPtr pointer = IntPtr.Zero;
+            try
+            {
+                window = ((dynamic)windows).Item(i);
+                var frame = new IntPtr((long)((dynamic)window).HWND);
+                if (frame != requestedFrame) continue;
+                var service = (IComServiceProvider)window;
+                var sid = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837");
+                var iid = new Guid("000214E2-0000-0000-C000-000000000046");
+                var hr = service.QueryService(ref sid, ref iid, out pointer);
+                var browserWindow = IntPtr.Zero;
+                if (hr >= 0 && pointer != IntPtr.Zero)
+                {
+                    browser = Marshal.GetObjectForIUnknown(pointer);
+                    ((IShellBrowserWindow)browser).GetWindow(out browserWindow);
+                }
+                var browserClass = DialogFollowNative.Class(browserWindow);
+                var active = browserClass == "ShellTabWindowClass"
+                    ? activeTab == browserWindow
+                    : browserWindow == frame;
+                if (!active || !DialogFollowNative.IsWindowVisible(browserWindow)) continue;
+                ((dynamic)window).Navigate(path);
+                return true;
+            }
+            catch { }
+            finally
+            {
+                if (pointer != IntPtr.Zero) Marshal.Release(pointer);
+                foreach (var value in new[] { browser, window }) if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value);
+            }
+        }
+        return false;
+    }
     public void Dispose()
     {
         Marshal.ReleaseComObject(windows); Marshal.ReleaseComObject(shell);

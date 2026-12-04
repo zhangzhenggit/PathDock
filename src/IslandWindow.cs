@@ -21,7 +21,10 @@ internal sealed partial class IslandWindow : Window
     int presentationFrames;
     TimeSpan presentationTime = TimeSpan.MinValue;
     bool drawingDirty;
-    double? rightViewportLimit;
+    double padLeft = ScenePadding, padTop = ScenePadding, padRight = ScenePadding, padBottom = ScenePadding;
+    double? rightViewportLimit, bottomViewportLimit;
+    public double OffsetX => padLeft;
+    public double OffsetY => padTop;
     public bool HasPresented { get; private set; }
     public bool HasSnapshot => scene.Snapshot != null;
     internal bool SnapshotFrozen => scene.Snapshot?.IsFrozen == true;
@@ -44,7 +47,11 @@ internal sealed partial class IslandWindow : Window
         // layered bitmap may still contain the previous endpoint capsule.
         Native.SetEmptyVisibleRegion(handle);
         panelWidth = width; panelHeight = height; scale = dpiScale; side = dockSide;
-        rightViewportLimit = null;
+        padLeft = padTop = padRight = padBottom = ScenePadding;
+        rightViewportLimit = bottomViewportLimit = null;
+        scene.OffsetX = padLeft; scene.OffsetY = padTop;
+        scene.HorizontalAlignment = HorizontalAlignment.Left;
+        scene.VerticalAlignment = VerticalAlignment.Top;
         scene.Snapshot = snapshot;
         var soft = new TransformedBitmap(snapshot, new ScaleTransform(.16, .16));
         var stride = soft.PixelWidth * 4;
@@ -52,7 +59,7 @@ internal sealed partial class IslandWindow : Window
         var materialized = BitmapSource.Create(soft.PixelWidth, soft.PixelHeight, soft.DpiX, soft.DpiY, PixelFormats.Pbgra32, null, pixels, stride);
         materialized.Freeze(); scene.SoftSnapshot = materialized;
         drawingDirty = true;
-        scene.Width = width + ScenePadding * 2; scene.Height = height + ScenePadding * 2;
+        scene.Width = width + padLeft + padRight; scene.Height = height + padTop + padBottom;
         Width = scene.Width; Height = scene.Height;
         if (handle == IntPtr.Zero) handle = new WindowInteropHelper(this).EnsureHandle();
         placement = null; HasPresented = false;
@@ -60,14 +67,15 @@ internal sealed partial class IslandWindow : Window
         CompositionTarget.Rendering -= WatchPresentation;
         CompositionTarget.Rendering += WatchPresentation;
     }
-    public void ConstrainRightEdge(double physicalRight)
+    public void ConstrainEdge(string dockSide, double physicalRight, double physicalBottom)
     {
-        rightViewportLimit = physicalRight;
-        // Keep the drawing's local origin, but omit the off-screen padding.
-        // Explicit left alignment prevents a wider scene being re-centred.
-        scene.HorizontalAlignment = HorizontalAlignment.Left;
-        scene.VerticalAlignment = VerticalAlignment.Top;
-        Width = panelWidth + ScenePadding;
+        if (dockSide == "right") { padRight = 0; rightViewportLimit = physicalRight; }
+        else if (dockSide == "left") { padLeft = 0; }
+        else if (dockSide == "top") { padTop = 0; }
+        else if (dockSide == "bottom") { padBottom = 0; bottomViewportLimit = physicalBottom; }
+        scene.OffsetX = padLeft; scene.OffsetY = padTop;
+        scene.Width = panelWidth + padLeft + padRight; scene.Height = panelHeight + padTop + padBottom;
+        Width = scene.Width; Height = scene.Height;
     }
     void WatchPresentation(object? sender, EventArgs e)
     {
@@ -76,7 +84,7 @@ internal sealed partial class IslandWindow : Window
             if (frame.RenderingTime == presentationTime) return;
             presentationTime = frame.RenderingTime;
         }
-        if (++presentationFrames < 2) return;
+        if (++presentationFrames < 1) return;
         if (placement is { } bounds) Native.SetVisibleRegion(handle, 0, 0, bounds.Width, bounds.Height, 0);
         HasPresented = true;
         CompositionTarget.Rendering -= WatchPresentation;
@@ -87,9 +95,10 @@ internal sealed partial class IslandWindow : Window
         var geometry = IslandGeometry.Sample(panelWidth, panelHeight, side, reveal, scale);
         var changed = drawingDirty || scene.Frame != geometry;
         scene.Frame = geometry;
-        var next = ((int)Math.Round(basePosition.X - ScenePadding * scale), (int)Math.Round(basePosition.Y - ScenePadding * scale),
-            (int)Math.Round((panelWidth + ScenePadding * 2) * scale), (int)Math.Round((panelHeight + ScenePadding * 2) * scale));
+        var next = ((int)Math.Round(basePosition.X - padLeft * scale), (int)Math.Round(basePosition.Y - padTop * scale),
+            (int)Math.Round((panelWidth + padLeft + padRight) * scale), (int)Math.Round((panelHeight + padTop + padBottom) * scale));
         if (rightViewportLimit is double right) next.Item3 = Math.Max(1, Math.Min(next.Item3, (int)Math.Round(right) - next.Item1));
+        if (bottomViewportLimit is double bottom) next.Item4 = Math.Max(1, Math.Min(next.Item4, (int)Math.Round(bottom) - next.Item2));
         if (placement != next)
         {
             var moved = closing && placement is { } old && old.Width == next.Item3 && old.Height == next.Item4
@@ -120,7 +129,7 @@ internal sealed partial class IslandWindow : Window
     public void CompleteHandoff()
     {
         Native.KeepAbove(handle);
-        remainingHandoffFrames = 2; handoffTime = TimeSpan.MinValue;
+        remainingHandoffFrames = 1; handoffTime = TimeSpan.MinValue;
         CompositionTarget.Rendering -= FinishHandoff; CompositionTarget.Rendering += FinishHandoff;
     }
     public void Cancel()
@@ -165,6 +174,7 @@ internal sealed partial class IslandWindow : Window
         protected override Visual GetVisualChild(int index) => index == 0 ? drawing : throw new ArgumentOutOfRangeException(nameof(index));
         public BitmapSource? Snapshot, SoftSnapshot;
         public IslandFrame Frame;
+        public double OffsetX = ScenePadding, OffsetY = ScenePadding;
         readonly RectangleGeometry clip = new();
         static readonly Brush shadowOuter = FrozenBrush(5), shadowMiddle = FrozenBrush(9), shadowInner = FrozenBrush(12);
         static Brush FrozenBrush(byte alpha) { var brush = new SolidColorBrush(Color.FromArgb(alpha, 22, 30, 42)); brush.Freeze(); return brush; }
@@ -173,7 +183,7 @@ internal sealed partial class IslandWindow : Window
         {
             using var context = drawing.RenderOpen();
             if (Snapshot == null) return;
-            var rect = Frame.Bounds; rect.Offset(ScenePadding, ScenePadding);
+            var rect = Frame.Bounds; rect.Offset(OffsetX, OffsetY);
             // Small fixed shadow rings, not a live blur over a full window.
             context.PushOpacity(4 * Frame.SharpOpacity * (1 - Frame.SharpOpacity));
             var shadow = rect; shadow.Inflate(6, 6); context.DrawRoundedRectangle(shadowOuter, null, shadow, Frame.Radius + 6, Frame.Radius + 6);

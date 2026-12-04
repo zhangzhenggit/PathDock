@@ -7,9 +7,11 @@ using System.Windows.Interop;
 
 namespace PathDock;
 
-public sealed record TargetWindow(IntPtr Handle, string Title, string ProcessName, int Pid)
+public sealed record TargetWindow(IntPtr Handle, string Title, string ProcessName, int Pid, string ClassName = "")
 {
     public bool IsTerminal => ProcessName.Equals("WindowsTerminal", StringComparison.OrdinalIgnoreCase) || ProcessName.Equals("OpenConsole", StringComparison.OrdinalIgnoreCase) || ProcessName.Equals("conhost", StringComparison.OrdinalIgnoreCase) || ProcessName.Equals("pwsh", StringComparison.OrdinalIgnoreCase) || ProcessName.Equals("powershell", StringComparison.OrdinalIgnoreCase) || ProcessName.Equals("cmd", StringComparison.OrdinalIgnoreCase) || ProcessName.Equals("mintty", StringComparison.OrdinalIgnoreCase);
+    public bool IsExplorer => ClassName is "CabinetWClass" or "ExploreWClass";
+    public bool IsFileDialog => ClassName == "#32770";
 }
 
 internal static partial class Native
@@ -122,6 +124,11 @@ internal static partial class Native
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder text, int count);
+    [DllImport("user32.dll", EntryPoint = "WindowFromPoint")] static extern IntPtr HitWindowFromPoint(POINT point);
+    internal delegate void WinEventProc(IntPtr hook, uint evt, IntPtr window, int objectId, int childId, uint thread, uint time);
+    [DllImport("user32.dll")] internal static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventProc callback, uint process, uint thread, uint flags);
+    [DllImport("user32.dll")] internal static extern bool UnhookWinEvent(IntPtr hook);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] static extern IntPtr GetWindowLong(IntPtr hwnd, int index);
@@ -140,11 +147,23 @@ internal static partial class Native
     [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort key, scan; public uint flags, time; public UIntPtr extra; }
     [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint mouseData, flags, time; public UIntPtr extra; }
 
+    public static string WindowClass(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return "";
+        var sb = new StringBuilder(128); GetClassNameW(hwnd, sb, sb.Capacity); return sb.ToString();
+    }
+    public static bool IsOwnWindowAtPoint(int x, int y)
+    {
+        var hit = HitWindowFromPoint(new POINT { X = x, Y = y });
+        if (hit == IntPtr.Zero) return false;
+        GetWindowThreadProcessId(hit, out var pid);
+        return pid == Environment.ProcessId;
+    }
     public static TargetWindow? ReadTarget()
     {
         var hwnd = GetForegroundWindow(); if (hwnd == IntPtr.Zero) return null;
         GetWindowThreadProcessId(hwnd, out var id); if (id == Environment.ProcessId) return null;
-        try { using var process = Process.GetProcessById((int)id); var sb = new StringBuilder(1024); GetWindowText(hwnd, sb, sb.Capacity); return new(hwnd, sb.ToString(), process.ProcessName, (int)id); }
+        try { using var process = Process.GetProcessById((int)id); var sb = new StringBuilder(1024); GetWindowText(hwnd, sb, sb.Capacity); return new(hwnd, sb.ToString(), process.ProcessName, (int)id, WindowClass(hwnd)); }
         catch { return null; }
     }
     public static void NoActivate(Window window, bool enabled)

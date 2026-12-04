@@ -10,17 +10,17 @@ namespace PathDock;
 
 internal sealed class DialogFollow : IDisposable
 {
-    sealed record Visit(IntPtr Owner, int Process, long Epoch, IntPtr Explorer, int ExplorerProcess, long Token, long Time);
-    sealed record Request(IntPtr Window, int Process, long Epoch, long Generation, long FilenameVersion, long Time);
+    sealed record Visit(IntPtr Explorer, int ExplorerProcess, long Token, long Time, string? CachedPath = null);
+    sealed record WorkItem(bool CacheOnly, IntPtr Window, int Process, long Generation, long FilenameVersion, long Time, long VisitToken = 0);
     readonly Action<Action> post;
     readonly DialogFollowNative.EventCallback foregroundCallback, valueCallback;
-    readonly Channel<Request> queue = Channel.CreateBounded<Request>(new BoundedChannelOptions(1) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
+    readonly Channel<WorkItem> queue = Channel.CreateBounded<WorkItem>(new BoundedChannelOptions(2) { SingleReader = true, FullMode = BoundedChannelFullMode.DropOldest });
     readonly Stopwatch clock = Stopwatch.StartNew();
     readonly object workerLock = new();
-    IntPtr foregroundHook, valueHook, destroyHook, previous, lastDialog;
+    IntPtr foregroundHook, valueHook, destroyHook, previous;
     string previousClass = "";
-    int lastDialogProcess, stopped, watchReady;
-    long epoch, generation, visitToken, attemptedToken, filenameVersion, folderVersion;
+    int stopped, watchReady;
+    long generation, visitToken, completedToken, completedDialog, filenameVersion, folderVersion;
     Visit? visit;
     FollowDialog? target;
     Thread? worker;
@@ -33,6 +33,15 @@ internal sealed class DialogFollow : IDisposable
         if (foregroundHook == IntPtr.Zero) throw new InvalidOperationException("无法监听文件对话框切换。");
         ForegroundChanged(IntPtr.Zero, 3, DialogFollowNative.GetForegroundWindow(), 0, 0, 0, 0);
     }
+    void EnsureWorker()
+    {
+        lock (workerLock)
+        {
+            if (worker != null || Volatile.Read(ref stopped) != 0) return;
+            worker = new Thread(ReadRequests) { IsBackground = true, Name = "PathDock dialog follow", Priority = ThreadPriority.BelowNormal };
+            worker.SetApartmentState(ApartmentState.STA); worker.Start();
+        }
+    }
     void ForegroundChanged(IntPtr hook, uint evt, IntPtr window, int objectId, int childId, uint thread, uint time)
     {
         if (Volatile.Read(ref stopped) != 0 || window == IntPtr.Zero || window == previous || window != DialogFollowNative.GetForegroundWindow()) return;
@@ -40,33 +49,32 @@ internal sealed class DialogFollow : IDisposable
         var now = clock.ElapsedMilliseconds;
         var source = Volatile.Read(ref visit);
         if (previousClass is "CabinetWClass" or "ExploreWClass" && source?.Explorer == previous)
-            Volatile.Write(ref visit, source with { Time = now });
+        {
+            var refreshed = source with { Time = now };
+            Volatile.Write(ref visit, refreshed);
+            // Snapshot the active Explorer folder as the user leaves so closing Explorer afterwards still works.
+            if (DialogFollowNative.Class(window) != "#32770")
+            {
+                queue.Writer.TryWrite(new WorkItem(true, previous, refreshed.ExplorerProcess, current, 0, now, refreshed.Token));
+                EnsureWorker();
+            }
+        }
         previous = window; previousClass = DialogFollowNative.Class(window);
         var tracked = Volatile.Read(ref target);
         if (tracked != null && !DialogFollowNative.IsWindow(new IntPtr(tracked.Identity.Window))) Watch(null);
         if (previousClass is "CabinetWClass" or "ExploreWClass")
         {
-            Volatile.Write(ref visit, new(lastDialog, lastDialogProcess, epoch, window, DialogFollowNative.ProcessId(window), ++visitToken, now));
+            var explorerPid = DialogFollowNative.ProcessId(window);
+            var token = ++visitToken;
+            Volatile.Write(ref visit, new(window, explorerPid, token, now));
             return;
         }
         if (previousClass != "#32770") return;
         var pid = DialogFollowNative.ProcessId(window);
-        if (pid == Environment.ProcessId || pid == 0) { lastDialog = IntPtr.Zero; epoch++; Volatile.Write(ref visit, null); return; }
-        if (lastDialog != window || lastDialogProcess != pid)
-        {
-            epoch++; lastDialog = window; lastDialogProcess = pid;
-            var recent = Volatile.Read(ref visit);
-            if (recent != null && (recent.Owner == IntPtr.Zero || !DialogFollowNative.IsWindow(recent.Owner)))
-                Volatile.Write(ref visit, recent with { Owner = window, Process = pid, Epoch = epoch, Token = ++visitToken });
-        }
-        var request = new Request(window, pid, epoch, current, Interlocked.Read(ref filenameVersion), now);
+        if (pid == Environment.ProcessId || pid == 0) return;
+        var request = new WorkItem(false, window, pid, current, Interlocked.Read(ref filenameVersion), now);
         if (!queue.Writer.TryWrite(request)) return;
-        lock (workerLock)
-        {
-            if (worker != null || Volatile.Read(ref stopped) != 0) return;
-            worker = new Thread(ReadRequests) { IsBackground = true, Name = "PathDock dialog follow", Priority = ThreadPriority.BelowNormal };
-            worker.SetApartmentState(ApartmentState.STA); worker.Start();
-        }
+        EnsureWorker();
     }
     void ValueChanged(IntPtr hook, uint evt, IntPtr window, int objectId, int childId, uint thread, uint time)
     {
@@ -75,9 +83,6 @@ internal sealed class DialogFollow : IDisposable
         if (evt == 0x8001)
         {
             if (window != new IntPtr(current.Identity.Window) || objectId != 0 || childId != 0) return;
-            var recent = Volatile.Read(ref visit);
-            if (recent?.Owner == window) Volatile.Write(ref visit, recent with { Owner = IntPtr.Zero });
-            if (lastDialog == window) { lastDialog = IntPtr.Zero; lastDialogProcess = 0; epoch++; }
             Watch(null);
             return;
         }
@@ -98,8 +103,8 @@ internal sealed class DialogFollow : IDisposable
             Volatile.Write(ref watchReady, valueHook != IntPtr.Zero && destroyHook != IntPtr.Zero ? 1 : 0);
         });
     }
-    bool Current(Request request) => Volatile.Read(ref stopped) == 0 && request.Generation == Interlocked.Read(ref generation)
-        && clock.ElapsedMilliseconds - request.Time <= 1000 && DialogFollowNative.GetForegroundWindow() == request.Window;
+    bool Current(WorkItem request) => Volatile.Read(ref stopped) == 0 && request.Generation == Interlocked.Read(ref generation)
+        && clock.ElapsedMilliseconds - request.Time <= 1500 && DialogFollowNative.GetForegroundWindow() == request.Window;
     void ReadRequests()
     {
         ExplorerReader? reader = null;
@@ -107,61 +112,90 @@ internal sealed class DialogFollow : IDisposable
         {
             while (queue.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult())
             {
-                if (!queue.Reader.TryRead(out var request) || !Current(request)) continue;
+                if (!queue.Reader.TryRead(out var request)) continue;
                 try
                 {
+                    if (request.CacheOnly)
+                    {
+                        var activeVisit = Volatile.Read(ref visit);
+                        if (activeVisit == null || activeVisit.Token != request.VisitToken || !DialogFollowNative.IsWindow(activeVisit.Explorer)) continue;
+                        reader ??= new ExplorerReader();
+                        var snapshot = DialogFollowRules.Select(activeVisit.Explorer.ToInt64(), reader.Read(activeVisit.Explorer));
+                        if (snapshot.Location != null)
+                        {
+                            var latest = Volatile.Read(ref visit);
+                            if (latest?.Token == request.VisitToken) Volatile.Write(ref visit, latest with { CachedPath = snapshot.Location.Path });
+                        }
+                        continue;
+                    }
+                    if (!Current(request)) continue;
+                    var source = Volatile.Read(ref visit);
+                    if (source == null || clock.ElapsedMilliseconds - source.Time > 120000) continue;
+                    if (source.Token == Interlocked.Read(ref completedToken) && request.Window.ToInt64() == Interlocked.Read(ref completedDialog)) continue;
+                    // Resolve the Explorer path first before capturing dialog draft, keeping the UI race window tiny.
+                    string? path = null;
+                    if (DialogFollowNative.IsWindow(source.Explorer) && DialogFollowNative.ProcessId(source.Explorer) == source.ExplorerProcess)
+                    {
+                        reader ??= new ExplorerReader();
+                        var selection = DialogFollowRules.Select(source.Explorer.ToInt64(), reader.Read(source.Explorer));
+                        path = selection.Location?.Path;
+                        if (path != null && Volatile.Read(ref visit)?.Token == source.Token)
+                            Volatile.Write(ref visit, source with { CachedPath = path });
+                    }
+                    path ??= source.CachedPath;
+                    if (path == null || !Current(request) || !Directory.Exists(path)) continue;
+
                     var dialog = DialogFollowNative.Describe(request.Window);
                     var readiness = Stopwatch.StartNew();
-                    while (dialog == null && Volatile.Read(ref visit) != null && Current(request) && readiness.ElapsedMilliseconds < 350)
+                    while (dialog == null && Current(request) && readiness.ElapsedMilliseconds < 400)
                     {
                         Thread.Sleep(20);
                         dialog = DialogFollowNative.Describe(request.Window);
                     }
-                    var cached = Volatile.Read(ref target);
                     if (dialog == null) { Watch(null); continue; }
-                    if (cached == null || cached.Identity != dialog.Identity || cached.Filename != dialog.Filename)
+                    var cached = Volatile.Read(ref target);
+                    var isNewDialog = cached == null || cached.Identity != dialog.Identity || cached.Filename != dialog.Filename;
+                    if (isNewDialog)
                     {
                         Watch(dialog);
-                        reader ??= new ExplorerReader();
-                        var pending = Volatile.Read(ref visit);
-                        if (pending == null || pending.Owner != request.Window || pending.Process != request.Process || pending.Epoch != request.Epoch) continue;
                         var registration = Stopwatch.StartNew();
                         while (Current(request) && Volatile.Read(ref watchReady) == 0 && registration.ElapsedMilliseconds < 150) Thread.Sleep(5);
-                        request = request with { FilenameVersion = Interlocked.Read(ref filenameVersion) };
                     }
-                    var source = Volatile.Read(ref visit);
-                    if (Volatile.Read(ref watchReady) == 0 || source == null || source.Owner != request.Window || source.Process != request.Process || source.Epoch != request.Epoch
-                        || source.Token == Interlocked.Read(ref attemptedToken) || clock.ElapsedMilliseconds - source.Time > 120000
-                        || !DialogFollowNative.IsWindow(source.Explorer) || DialogFollowNative.ProcessId(source.Explorer) != source.ExplorerProcess) continue;
+                    if (Volatile.Read(ref watchReady) == 0 || !Current(request)) continue;
+                    if (DialogFollowNative.LocationMatches(dialog.AddressToolbar, path))
+                    {
+                        Interlocked.Exchange(ref completedToken, source.Token);
+                        Interlocked.Exchange(ref completedDialog, request.Window.ToInt64());
+                        continue;
+                    }
                     var wait = Stopwatch.StartNew();
-                    while (Current(request) && DialogFollowNative.InputBusy() && wait.ElapsedMilliseconds < 300) Thread.Sleep(5);
+                    while (Current(request) && DialogFollowNative.InputBusy() && wait.ElapsedMilliseconds < 350) Thread.Sleep(5);
                     if (!Current(request) || DialogFollowNative.InputBusy()) continue;
-                    var draft = DialogFollowNative.Capture(dialog);
-                    if (draft == null || request.FilenameVersion != Interlocked.Read(ref filenameVersion) || !DialogFollowNative.FolderUnchanged(dialog)) continue;
+                    // Snapshot versions right before capture so initial dialog population doesn't false-abort.
+                    var readyFilenameVersion = isNewDialog ? Interlocked.Read(ref filenameVersion) : request.FilenameVersion;
                     var readyFolderVersion = Interlocked.Read(ref folderVersion);
-                    reader ??= new ExplorerReader();
-                    var selection = DialogFollowRules.Select(source.Explorer.ToInt64(), reader.Read(source.Explorer));
-                    if (selection.Location == null || !Current(request)) continue;
-                    var path = selection.Location.Path;
-                    var exists = Directory.Exists(path);
-                    var intent = new NavigationIntent(dialog.Identity, source.Token, path, request.Generation, request.FilenameVersion, request.Time, readyFolderVersion);
+                    var draft = DialogFollowNative.Capture(dialog);
+                    if (draft == null || readyFilenameVersion != Interlocked.Read(ref filenameVersion)) continue;
+                    var intent = new NavigationIntent(dialog.Identity, source.Token, path, request.Generation, readyFilenameVersion, request.Time, readyFolderVersion);
                     var live = new LiveState(dialog.Identity, DialogFollowNative.IdentityMatches(dialog), DialogFollowNative.GetForegroundWindow() == request.Window,
-                        true, true, exists, exists, Interlocked.Read(ref generation), Interlocked.Read(ref filenameVersion), DialogFollowNative.InputBusy(), false,
+                        true, true, true, true, Interlocked.Read(ref generation), Interlocked.Read(ref filenameVersion), DialogFollowNative.InputBusy(), false,
                         (int)wait.ElapsedMilliseconds, clock.ElapsedMilliseconds, Interlocked.Read(ref folderVersion));
                     if (DialogCommitRules.Check(intent, live) != "Ready" || !DialogFollowNative.DraftUnchanged(dialog, draft)) continue;
-                    // Navigation temporarily borrows the filename field. Its own value events are expected.
                     bool Valid() => Current(request);
-                    Interlocked.Exchange(ref attemptedToken, source.Token);
-                    DialogFollowNative.Navigate(dialog, draft, path, Valid);
+                    if (DialogFollowNative.Navigate(dialog, draft, path, Valid))
+                    {
+                        Interlocked.Exchange(ref completedToken, source.Token);
+                        Interlocked.Exchange(ref completedDialog, request.Window.ToInt64());
+                    }
                 }
                 catch (Exception ex)
                 {
+                    Trace.WriteLine("PathDock dialog follow skipped: " + ex.Message);
                     if (ex is COMException or InvalidComObjectException)
                     {
                         try { reader?.Dispose(); } catch (COMException) { } catch (InvalidComObjectException) { }
                         reader = null;
                     }
-                    // Unavailable providers cancel this visit without interrupting the application.
                 }
             }
         }

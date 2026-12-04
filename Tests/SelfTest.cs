@@ -80,6 +80,17 @@ internal static class SelfTest
             Test("Null bookmark entries are recovered safely", () => { var directory = Path.Combine(root, "null-entry"); Directory.CreateDirectory(directory); File.WriteAllText(Path.Combine(directory, "settings.json"), "{\"Folders\":[null]}"); var store = new DockStore(directory, false); Require(store.RecoveryNotice != null); });
             Test("Duplicate loaded paths are merged with pinned entries preferred", () => { var directory = Path.Combine(root, "duplicates"); Directory.CreateDirectory(directory); File.WriteAllText(Path.Combine(directory, "settings.json"), "{\"Folders\":[{\"Path\":\"C:\\\\Projects\",\"Pinned\":false},{\"Path\":\"c:\\\\projects\",\"Pinned\":true}]}"); var store = new DockStore(directory, false); Require(store.State.Folders.Count == 1 && store.State.Folders[0].Pinned); });
             Test("Only declared terminal processes trigger terminal choices", () => { Require(new TargetWindow(IntPtr.Zero, "Codex", "WindowsTerminal", 0).IsTerminal); Require(!new TargetWindow(IntPtr.Zero, "PowerShell documentation", "msedge", 0).IsTerminal); });
+            Test("Explorer and file dialog target classes are identified accurately", () => {
+                Require(new TargetWindow(IntPtr.Zero, "Downloads", "explorer", 0, "CabinetWClass").IsExplorer);
+                Require(new TargetWindow(IntPtr.Zero, "打开", "notepad", 0, "#32770").IsFileDialog);
+                Require(!new TargetWindow(IntPtr.Zero, "Code", "Code", 0, "Chrome_WidgetWin_1").IsExplorer);
+            });
+            Test("Animation preference defaults to enabled and survives reload", () => {
+                var store = new DockStore(Path.Combine(root, "anim-pref"), false);
+                Require(store.State.EnableAnimations);
+                store.State.EnableAnimations = false; store.Save();
+                Require(!new DockStore(store.Root, false).State.EnableAnimations);
+            });
             var codexView = "› Ask Codex to do anything\nGPT-6.1 · 99% context left\n? for shortcuts";
             Test("Codex input signature requires prompt and current footer", () => Require(AutoTarget.LooksLikeCodexInput(codexView)));
             Test("Existing Codex draft is recognized when the idle hint disappears", () => Require(AutoTarget.LooksLikeCodexInput("› 请检查这个项目\nGPT-6.1 · 99% context left\nCtrl+G to edit in editor")));

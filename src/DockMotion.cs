@@ -6,12 +6,14 @@ internal readonly record struct DockMotionFrame(double Position, double Velocity
 
 internal static class DockMotion
 {
+    internal const double OpenDuration = .16, CloseDuration = .14;
+
     // Finite, monotone easing. Reversals never continue towards the old target.
     internal static DockMotionFrame Sample(double start, double target, double velocity, double seconds)
     {
         var distance = target - start;
         if (Math.Abs(distance) < 1e-7) return new(target, 0, true);
-        var duration = (target > .5 ? .40 : .42) * (.45 + .55 * Math.Sqrt(Math.Abs(distance)));
+        var duration = (target > .5 ? OpenDuration : CloseDuration) * (.45 + .55 * Math.Sqrt(Math.Abs(distance)));
         var t = Math.Clamp(seconds / duration, 0, 1);
         if (t >= 1) return new(target, 0, true);
         // Clamp the forward tangent so the derivative remains nonnegative.

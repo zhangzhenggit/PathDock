@@ -52,25 +52,25 @@ public sealed partial class MainWindow
         try
         {
             var bounds = Native.WindowBounds(handle);
+            // Outside click dismisses open ContextMenu and collapses the panel immediately.
+            var menu = NewMenu();
+            AddAction(menu, "测试项", () => Task.CompletedTask);
+            OpenMenu(menu, surface);
+            await Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            var menuOpened = menu.IsOpen && menuDepth > 0;
             OutsideClick(bounds.Left - 50, bounds.Top - 50);
-            var deferred = outsideHideTimer.IsEnabled && !collapsed && !animating
-                && outsideHideTimer.Interval.TotalMilliseconds >= 100;
-            RestartHideTimer(); // Returning to or interacting with the panel.
-            await Task.Delay(160);
-            var cancelled = !outsideHideTimer.IsEnabled && !collapsed && !animating;
-            OutsideClick(bounds.Left - 50, bounds.Top - 50);
-            var timeout = Stopwatch.StartNew();
-            while (!collapsed && timeout.ElapsedMilliseconds < 1500) await Task.Delay(10);
+            var menuDismissed = !menu.IsOpen && menuDepth == 0;
             var applied = collapsed;
+            var timeout = Stopwatch.StartNew();
             while (animating && timeout.ElapsedMilliseconds < 2500) await Task.Delay(10);
             var collapsedClean = !animating && !islandActive;
             Expand(); timeout.Restart();
             var openingCoverSafe = !openingHandleCover || edgeWindow?.IsOpeningCoverSafe == true;
             while (animating && timeout.ElapsedMilliseconds < 2000) await Task.Delay(10);
             var expandedClean = !animating && !collapsed && !islandActive;
-            return openingCoverSafe && deferred && cancelled && applied && collapsedClean && expandedClean
+            return openingCoverSafe && menuOpened && menuDismissed && applied && collapsedClean && expandedClean
                 && surface.Effect == null && Ui.PanelBackground.IsFrozen && Ui.EdgeBackground.IsFrozen;
         }
-        finally { outsideHideTimer.Stop(); store.State.KeepOpen = keepOpen; RestartHideTimer(); }
+        finally { CloseAllMenus(); store.State.KeepOpen = keepOpen; RestartHideTimer(); }
     }
 }

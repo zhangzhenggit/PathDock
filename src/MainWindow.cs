@@ -3,13 +3,13 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
-
 using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 
@@ -29,6 +29,11 @@ public sealed partial class MainWindow : Window
     EdgeWindow? edgeWindow;
     DialogFollow? dialogFollow;
     OutsideClickMonitor? outsideClickMonitor;
+    Native.WinEventProc? foregroundCallback;
+    IntPtr foregroundHook;
+    EventWaitHandle? activateEvent;
+    RegisteredWaitHandle? activateRegistration;
+    DockDialog? activeDialog;
     bool animating, draggingPanel, floatingTransition, waitingForFirstRender, openingHandleCover;
     Point dockPosition, floatingPosition;
     double reveal = 1, transitionFrom = 1, transitionTo = 1;
@@ -42,17 +47,18 @@ public sealed partial class MainWindow : Window
     int motionFrames;
     readonly StackPanel fixedList = new(), recentList = new();
     readonly TextBlock status = Ui.Text("准备就绪", 11, Ui.Muted);
+    readonly Border filterBar = new();
+    readonly TextBox filterInput = new();
+    readonly List<(FolderEntry Entry, Button Row)> visibleRows = new();
+    int selectedRowIndex = -1;
 
-
-    readonly DispatcherTimer targetTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
-    readonly DispatcherTimer recentTimer = new() { Interval = TimeSpan.FromSeconds(3) };
-    readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromSeconds(3) };
-    readonly DispatcherTimer outsideHideTimer = new() { Interval = TimeSpan.FromMilliseconds(110) };
-    readonly DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+    readonly DispatcherTimer targetTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
+    readonly DispatcherTimer recentTimer = new() { Interval = TimeSpan.FromSeconds(10) };
+    readonly DispatcherTimer hideTimer = new() { Interval = TimeSpan.FromSeconds(3.5) };
+    readonly DispatcherTimer toastTimer = new() { Interval = TimeSpan.FromSeconds(2.5) };
     readonly RecentActivityReader activityReader = new();
     Task<List<RecentActivity>>? activityRead;
     List<ShellSession> availableSessions = new();
-    Task<List<ShellSession>>? sessionRead;
     HashSet<string> explorerSeen = new(StringComparer.OrdinalIgnoreCase);
     Task<List<string>>? explorerRead;
     Forms.NotifyIcon? tray;
@@ -65,7 +71,8 @@ public sealed partial class MainWindow : Window
     IntPtr handle;
     HwndSource? source;
     bool initialized, renderPending;
-    IntPtr previousForeground;
+    IntPtr previousForeground, expandedForeground;
+    string previousForegroundClass = "";
     const double PanelWidth = 300;
     double desiredHeight = 300;
     readonly ScrollViewer folderScroll = new();
@@ -89,18 +96,23 @@ public sealed partial class MainWindow : Window
         SourceInitialized += (_, _) =>
         {
             handle = new WindowInteropHelper(this).Handle; source = HwndSource.FromHwnd(handle); source.AddHook(WindowMessage); Native.NoActivate(this, true); Native.ConfigureDockFrame(handle);
-            if (!Native.RegisterHotKey(handle, 1, 0x4003, 0x20)) Toast("快捷键已被占用，可点击屏幕边缘展开");
+            if (!Native.RegisterHotKey(handle, 1, 0x4003, 0x20)) Toast("快捷键已被占用，可点击屏幕边缘展开", true);
         };
         Loaded += async (_, _) =>
         {
             if (initialized) return; initialized = true;
-            Place(); CreateTray(); targetTimer.Start(); recentTimer.Start(); Render();
-            if (!preview) outsideClickMonitor = new OutsideClickMonitor((x, y) =>
-                Dispatcher.BeginInvoke(new Action(() => OutsideClick(x, y))));
-            if (!collapsed) RestartHideTimer();
+            Place(); CreateTray(); recentTimer.Start(); Render();
+            if (!preview)
+            {
+                outsideClickMonitor = new OutsideClickMonitor((x, y) =>
+                    Dispatcher.BeginInvoke(new Action(() => OutsideClick(x, y))));
+                StartForegroundMonitor();
+                StartActivationListener();
+            }
+            if (!collapsed) { targetTimer.Start(); expandedForeground = Native.GetForegroundWindow(); RestartHideTimer(); }
             if (!preview && store.State.FollowFileDialogs) { try { SetDialogFollow(true); } catch (Exception ex) { Toast(ex.Message, true); } }
             if (collapsed) ShowEdgeWindow();
-            if (store.RecoveryNotice != null) Toast(store.RecoveryNotice);
+            if (store.RecoveryNotice != null) Toast(store.RecoveryNotice, true);
             _ = Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => {
                 if (exiting || animating || islandWindow != null || SystemParameters.HighContrast || (RenderCapability.Tier >> 16) < 2) return;
                 try {
@@ -109,46 +121,247 @@ public sealed partial class MainWindow : Window
                 }
                 catch (Exception error) { Trace.WriteLine("PathDock animation prewarm skipped: " + error); }
             }));
-            if (!preview) await CollectRecent();
+            if (!preview) await CollectRecent(includeExplorer: true);
         };
-        targetTimer.Tick += (_, _) => { if (!animating) { TrackTarget(); TryRenderPending(); } };
-        recentTimer.Tick += async (_, _) => { if (!preview) await CollectRecent(); };
-        hideTimer.Tick += (_, _) => { hideTimer.Stop(); if (!store.State.KeepOpen && !dialogOpen && menuDepth == 0 && !draggingPanel) Collapse(); };
-        outsideHideTimer.Tick += (_, _) => {
-            outsideHideTimer.Stop();
-            if (CanDismissOutside()) Collapse();
-        };
+        targetTimer.Tick += (_, _) => { if (!animating && !collapsed) { RefreshTargetTitle(); TryRenderPending(); } };
+        recentTimer.Tick += async (_, _) => { if (!preview) await CollectRecent(includeExplorer: false); };
+        hideTimer.Tick += (_, _) => { hideTimer.Stop(); if (!store.State.KeepOpen && !dialogOpen && menuDepth == 0 && !draggingPanel && !IsFiltering) Collapse(); };
         toastTimer.Tick += (_, _) => { toastTimer.Stop(); status.Text = ""; status.Visibility = Visibility.Collapsed; };
         MouseMove += (_, _) => RestartHideTimer();
         PreviewMouseDown += (_, _) => RestartHideTimer();
         PreviewMouseWheel += (_, _) => RestartHideTimer();
-        Deactivated += (_, _) => { Native.NoActivate(this, true); Keyboard.ClearFocus(); };
-        PreviewKeyDown += (_, e) => { RestartHideTimer(); if (e.Key == Key.Escape) { Collapse(); e.Handled = true; } };
+        Deactivated += (_, _) => { if (!dialogOpen) { Native.NoActivate(this, true); Keyboard.ClearFocus(); } };
+        PreviewKeyDown += OnPreviewKeyDown;
         AllowDrop = true; DragOver += DragOverFolder; Drop += DropFolder;
         SizeChanged += (_, _) => { if (handle != IntPtr.Zero) { UpdateDockRegion(); if (collapsed && !animating) ShowEdgeWindow(); } };
-        Closing += (_, _) => { exiting = true; outsideClickMonitor?.Dispose(); dialogFollow?.Dispose(); edgeWindow?.Close(); islandWindow?.Close(); CompositionTarget.Rendering -= AnimateDock; targetTimer.Stop(); recentTimer.Stop(); hideTimer.Stop(); outsideHideTimer.Stop(); toastTimer.Stop(); Native.UnregisterHotKey(handle, 1); source?.RemoveHook(WindowMessage); tray?.ContextMenuStrip?.Dispose(); tray?.Icon?.Dispose(); tray?.Dispose(); store.Save(); };
+        Closing += (_, _) =>
+        {
+            exiting = true;
+            if (foregroundHook != IntPtr.Zero) { Native.UnhookWinEvent(foregroundHook); foregroundHook = IntPtr.Zero; }
+            activateRegistration?.Unregister(null); activateEvent?.Dispose();
+            activeDialog?.Close();
+            outsideClickMonitor?.Dispose(); dialogFollow?.Dispose(); edgeWindow?.Close(); islandWindow?.Close();
+            CompositionTarget.Rendering -= AnimateDock;
+            targetTimer.Stop(); recentTimer.Stop(); hideTimer.Stop(); toastTimer.Stop();
+            Native.UnregisterHotKey(handle, 1); source?.RemoveHook(WindowMessage);
+            tray?.ContextMenuStrip?.Dispose(); tray?.Icon?.Dispose(); tray?.Dispose();
+            store.Save();
+        };
     }
+
+    bool IsFiltering => filterBar.Visibility == Visibility.Visible;
+
+    void StartActivationListener()
+    {
+        try
+        {
+            activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, Program.ActivateEventName);
+            activateRegistration = ThreadPool.RegisterWaitForSingleObject(activateEvent, (_, _) =>
+            {
+                if (!exiting) Dispatcher.BeginInvoke(new Action(Expand));
+            }, null, -1, false);
+        }
+        catch { }
+    }
+
+    void StartForegroundMonitor()
+    {
+        foregroundCallback = OnForegroundChanged;
+        foregroundHook = Native.SetWinEventHook(3, 3, IntPtr.Zero, foregroundCallback, 0, 0, 0);
+        previousForeground = Native.GetForegroundWindow();
+        previousForegroundClass = Native.WindowClass(previousForeground);
+        target = Native.ReadTarget();
+    }
+
+    void OnForegroundChanged(IntPtr hook, uint evt, IntPtr window, int objectId, int childId, uint thread, uint time)
+    {
+        if (exiting || window == IntPtr.Zero || window == previousForeground) return;
+        var prevClass = previousForegroundClass;
+        previousForeground = window;
+        previousForegroundClass = Native.WindowClass(window);
+
+        if (prevClass is "CabinetWClass" or "ExploreWClass" && store.State.RecordRecent)
+            _ = CollectExplorerRecent();
+
+        var fresh = Native.ReadTarget();
+        if (fresh == null) return; // Focus moved to one of our own windows (dialog/search).
+        target = fresh;
+
+        if (collapsed)
+        {
+            if (!animating) ShowEdgeWindow();
+            return;
+        }
+
+        // Fallback dismissal when user switches focus (e.g. clicking an elevated/admin window
+        // where a non-elevated low-level mouse hook is blocked by UIPI, or via Alt+Tab).
+        if (window != expandedForeground && !dialogOpen && !performing && !draggingPanel)
+        {
+            if (openMenus.Count > 0) CloseAllMenus();
+            if (!store.State.KeepOpen) Collapse();
+        }
+    }
+
+    void RefreshTargetTitle()
+    {
+        if (dialogOpen || menuDepth > 0 || IsFiltering) return;
+        var foreground = Native.ReadTarget();
+        if (foreground != null) target = foreground;
+    }
+
     void RestartHideTimer()
     {
-        outsideHideTimer.Stop();
         hideTimer.Stop();
-        if (!collapsed && !animating && !performing && !store.State.KeepOpen && !dialogOpen && menuDepth == 0 && !draggingPanel) hideTimer.Start();
+        if (!collapsed && !animating && !performing && !store.State.KeepOpen && !dialogOpen && menuDepth == 0 && !draggingPanel && !IsFiltering)
+            hideTimer.Start();
     }
+
+    bool IsPointInOpenMenu(int x, int y)
+    {
+        foreach (var menu in openMenus)
+        {
+            if (!menu.IsOpen) continue;
+            if (PresentationSource.FromVisual(menu) is HwndSource menuSource && menuSource.Handle != IntPtr.Zero)
+            {
+                var rect = Native.WindowBounds(menuSource.Handle);
+                if (x >= rect.Left && x < rect.Right && y >= rect.Top && y < rect.Bottom) return true;
+            }
+        }
+        // Check submenu popups belonging to our process (not the main panel, edge capsule, or dialogs).
+        if (Native.IsOwnWindowAtPoint(x, y))
+        {
+            var mainRect = Native.WindowBounds(handle);
+            var inMain = x >= mainRect.Left && x < mainRect.Right && y >= mainRect.Top && y < mainRect.Bottom;
+            if (!inMain)
+            {
+                if (edgeWindow?.IsVisible == true)
+                {
+                    var edgeHandle = new WindowInteropHelper(edgeWindow).Handle;
+                    if (edgeHandle != IntPtr.Zero)
+                    {
+                        var er = Native.WindowBounds(edgeHandle);
+                        if (x >= er.Left && x < er.Right && y >= er.Top && y < er.Bottom) return false;
+                    }
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void CloseAllMenus()
+    {
+        foreach (var menu in openMenus.ToArray()) menu.IsOpen = false;
+        openMenus.Clear();
+        menuDepth = 0;
+    }
+
     void OutsideClick(int x, int y)
     {
-        if (!CanDismissOutside() || handle == IntPtr.Zero) return;
+        if (exiting || handle == IntPtr.Zero) return;
+        if (openMenus.Count > 0)
+        {
+            openMenus.RemoveWhere(m => !m.IsOpen);
+            menuDepth = openMenus.Count;
+        }
         var bounds = Native.WindowBounds(handle);
-        if (x >= bounds.Left && x < bounds.Right && y >= bounds.Top && y < bounds.Bottom) return;
-        hideTimer.Stop(); outsideHideTimer.Stop(); outsideHideTimer.Start();
+        var inMain = !collapsed && x >= bounds.Left && x < bounds.Right && y >= bounds.Top && y < bounds.Bottom;
+        if (openMenus.Count > 0)
+        {
+            if (!IsPointInOpenMenu(x, y))
+            {
+                CloseAllMenus();
+                if (!inMain && CanDismissOutside()) Collapse();
+            }
+            return;
+        }
+        if (inMain) return;
+        if (CanDismissOutside()) Collapse();
     }
-    bool CanDismissOutside() => !exiting && !collapsed && !animating && !performing && !store.State.KeepOpen && !dialogOpen && menuDepth == 0 && !draggingPanel;
+
+    bool CanDismissOutside() => !exiting && !collapsed && !performing && !store.State.KeepOpen && !dialogOpen && menuDepth == 0 && !draggingPanel;
+
     IntPtr WindowMessage(IntPtr hwnd, int message, IntPtr wp, IntPtr lp, ref bool handled)
     {
-        if (message == 0x0021 && !dialogOpen) { handled = true; return new IntPtr(3); }
+        if (message == 0x0021 && !dialogOpen && !IsFiltering) { handled = true; return new IntPtr(3); }
         if (message == 0x0312 && wp.ToInt32() == 1) { if (collapsed) Expand(); else Collapse(); handled = true; }
         if (message == 0x001A || message == 0x02E0 || message == 0x007E) Dispatcher.BeginInvoke(new Action(Place));
         return IntPtr.Zero;
     }
+
+    void OnPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        RestartHideTimer();
+        if (e.Key == Key.F && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+        {
+            ShowFilter();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.Escape)
+        {
+            if (IsFiltering) { HideFilter(); e.Handled = true; return; }
+            if (openMenus.Count > 0) { CloseAllMenus(); e.Handled = true; return; }
+            Collapse();
+            e.Handled = true;
+            return;
+        }
+        if (IsFiltering && visibleRows.Count > 0)
+        {
+            if (e.Key == Key.Down)
+            {
+                SetSelectedRow((selectedRowIndex + 1) % visibleRows.Count);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Up)
+            {
+                SetSelectedRow(selectedRowIndex <= 0 ? visibleRows.Count - 1 : selectedRowIndex - 1);
+                e.Handled = true;
+            }
+            else if (e.Key == Key.Enter)
+            {
+                var idx = selectedRowIndex >= 0 && selectedRowIndex < visibleRows.Count ? selectedRowIndex : 0;
+                var picked = visibleRows[idx];
+                HideFilter();
+                _ = Perform(picked.Entry, store.State.ActionMode, picked.Row, target);
+                e.Handled = true;
+            }
+        }
+    }
+
+    void ShowFilter()
+    {
+        if (collapsed) Expand();
+        filterBar.Visibility = Visibility.Visible;
+        EnableEditing();
+        filterInput.Focus();
+        filterInput.SelectAll();
+        Render();
+        if (visibleRows.Count > 0) SetSelectedRow(0);
+    }
+
+    void HideFilter(bool rerender = true)
+    {
+        var wasOpen = filterBar.Visibility == Visibility.Visible;
+        filterInput.Text = "";
+        filterBar.Visibility = Visibility.Collapsed;
+        SetSelectedRow(-1);
+        if (!dialogOpen) { Keyboard.ClearFocus(); Native.NoActivate(this, true); }
+        if (wasOpen && rerender) { Render(); RestartHideTimer(); }
+    }
+
+    void SetSelectedRow(int index)
+    {
+        if (selectedRowIndex >= 0 && selectedRowIndex < visibleRows.Count)
+            visibleRows[selectedRowIndex].Row.Background = Brushes.Transparent;
+        selectedRowIndex = index;
+        if (selectedRowIndex >= 0 && selectedRowIndex < visibleRows.Count)
+        {
+            visibleRows[selectedRowIndex].Row.Background = Ui.SelectionBackground;
+            visibleRows[selectedRowIndex].Row.BringIntoView();
+        }
+    }
+
     void Build()
     {
         surface.Margin = new Thickness(0); surface.CornerRadius = new CornerRadius(0);
@@ -162,7 +375,7 @@ public sealed partial class MainWindow : Window
         edgeButton.Click += (_, _) => Expand(); host.Children.Add(edgeButton);
         layout.Margin = new Thickness(7, 0, 7, 6);
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new RowDefinition());
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var header = new Grid { Height = 36, Background = Ui.HeaderBackground, Margin = new Thickness(-7, 0, -7, 0) };
@@ -173,20 +386,74 @@ public sealed partial class MainWindow : Window
         header.MouseLeftButtonDown += (_, e) => { if (e.ClickCount != 1 || IsTitleButton(e.OriginalSource as DependencyObject)) return; try { draggingPanel = true; hideTimer.Stop(); DragMove(); } catch (InvalidOperationException) { } finally { draggingPanel = false; SavePanelPosition(); RestartHideTimer(); } e.Handled = true; };
         header.Children.Add(brand);
         var tools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0) };
+        var addButton = Ui.IconButton("\uE710", "添加目录");
+        addButton.Click += (_, _) => PickAndAddFolder();
+        tools.Children.Add(addButton);
+        var searchButton = Ui.IconButton("\uE721", "筛选目录 (Ctrl+F)");
+        searchButton.Click += (_, _) => { if (IsFiltering) HideFilter(); else ShowFilter(); };
+        tools.Children.Add(searchButton);
         pin = Ui.IconButton("\uE718", "固定面板"); UpdatePin();
         pin.Click += (_, _) => { store.State.KeepOpen = !store.State.KeepOpen; store.Save(); UpdatePin(); RestartHideTimer(); };
         tools.Children.Add(pin);
         var more = Ui.IconButton("\uE712", "更多"); more.Click += (_, _) => ShowPanelMenu(more); tools.Children.Add(more);
         Grid.SetColumn(tools, 1); header.Children.Add(tools); layout.Children.Add(header);
+
+        filterInput.FontSize = Ui.ExplorerFontSize;
+        filterInput.Padding = new Thickness(6, 4, 6, 4);
+        filterInput.BorderThickness = new Thickness(0);
+        filterInput.Background = Brushes.Transparent;
+        filterInput.Foreground = Ui.Ink;
+        filterInput.VerticalContentAlignment = VerticalAlignment.Center;
+        filterInput.TextChanged += (_, _) => { Render(); if (IsFiltering && visibleRows.Count > 0) SetSelectedRow(0); };
+        var filterGrid = new Grid();
+        filterGrid.ColumnDefinitions.Add(new ColumnDefinition());
+        filterGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var placeholder = Ui.Text("输入名称或路径筛选…", Math.Max(11, Ui.ExplorerFontSize - 1), Ui.Muted);
+        placeholder.Margin = new Thickness(8, 0, 0, 0);
+        placeholder.IsHitTestVisible = false;
+        filterInput.TextChanged += (_, _) => placeholder.Visibility = string.IsNullOrEmpty(filterInput.Text) ? Visibility.Visible : Visibility.Collapsed;
+        filterGrid.Children.Add(placeholder);
+        filterGrid.Children.Add(filterInput);
+        var clearFilter = Ui.IconButton("\uE711", "关闭筛选");
+        clearFilter.Width = 24; clearFilter.Height = 24; clearFilter.Padding = new Thickness(3);
+        clearFilter.Click += (_, _) => HideFilter();
+        Grid.SetColumn(clearFilter, 1); filterGrid.Children.Add(clearFilter);
+        filterBar.Child = filterGrid;
+        filterBar.Background = Brushes.White;
+        filterBar.BorderBrush = Ui.Line;
+        filterBar.BorderThickness = new Thickness(1);
+        filterBar.CornerRadius = new CornerRadius(4);
+        filterBar.Margin = new Thickness(4, 6, 4, 2);
+        filterBar.Visibility = Visibility.Collapsed;
+        Grid.SetRow(filterBar, 1); layout.Children.Add(filterBar);
+
         var lists = new StackPanel();
         lists.Children.Add(SectionHeader("固定")); lists.Children.Add(fixedList);
         lists.Children.Add(SectionHeader("最近")); lists.Children.Add(recentList);
-        folderScroll.Content = lists; folderScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
+        folderScroll.Content = lists; folderScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         folderScroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled; folderScroll.PanningMode = PanningMode.VerticalOnly;
-        Grid.SetRow(folderScroll, 1); layout.Children.Add(folderScroll);
+        Grid.SetRow(folderScroll, 2); layout.Children.Add(folderScroll);
         status.Text = ""; status.Visibility = Visibility.Collapsed; status.TextWrapping = TextWrapping.Wrap; status.Margin = new Thickness(5, 5, 5, 2);
-        Grid.SetRow(status, 2); layout.Children.Add(status);
+        Grid.SetRow(status, 3); layout.Children.Add(status);
     }
+
+    void PickAndAddFolder()
+    {
+        dialogOpen = true; hideTimer.Stop(); EnableEditing();
+        try
+        {
+            using var picker = new Forms.FolderBrowserDialog { Description = "选择要添加到 PathDock 固定区的文件夹", UseDescriptionForTitle = true };
+            if (picker.ShowDialog() == Forms.DialogResult.OK && Directory.Exists(picker.SelectedPath))
+            {
+                store.AddPinned(picker.SelectedPath);
+                Render();
+                Toast("已添加到固定目录");
+            }
+        }
+        catch (Exception ex) { Toast(ex.Message, true); }
+        finally { dialogOpen = false; Native.NoActivate(this, true); Render(); RestartHideTimer(); }
+    }
+
     static bool IsTitleButton(DependencyObject? source)
     {
         while (source != null)
@@ -196,10 +463,13 @@ public sealed partial class MainWindow : Window
         }
         return false;
     }
+
     void ShowPanelMenu(FrameworkElement anchor)
     {
         var menu = NewMenu();
         AddAction(menu, "点击行为…", () => { ShowModeMenu(anchor); return Task.CompletedTask; });
+        if (store.State.FloatingPanel)
+            AddAction(menu, "恢复贴边停靠", () => { store.State.FloatingPanel = false; store.Save(); Place(); Toast("已恢复贴边停靠"); return Task.CompletedTask; });
         menu.Items.Add(new Separator());
         AddAction(menu, "设置…", () => { ShowSettings(); return Task.CompletedTask; });
         AddAction(menu, "收起", () => { CollapseFromMenu(menu); return Task.CompletedTask; });
@@ -207,11 +477,13 @@ public sealed partial class MainWindow : Window
         AddAction(menu, "退出", () => { Close(); return Task.CompletedTask; });
         OpenMenu(menu, anchor);
     }
+
     void CollapseFromMenu(ContextMenu menu)
     {
         menu.IsOpen = false;
         Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(Collapse));
     }
+
     Grid SectionHeader(string text)
     {
         var grid = new Grid { Height = 27, Margin = new Thickness(5, 2, 5, 0) };
@@ -223,12 +495,15 @@ public sealed partial class MainWindow : Window
         var line = new Border { Height = 1, Background = Ui.Line, Margin = new Thickness(9, 1, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         Grid.SetColumn(line, 1); grid.Children.Add(line); return grid;
     }
+
     void TryRenderPending()
     {
         if (renderPending && (collapsed || !IsMouseOver)) Render();
     }
+
     sealed record RowStamp(FolderEntry Entry, string Name, string Path, bool Pinned);
-    void SynchronizeRows(StackPanel panel, System.Collections.Generic.IReadOnlyList<FolderEntry> entries)
+
+    void SynchronizeRows(StackPanel panel, IReadOnlyList<FolderEntry> entries)
     {
         if (entries.Count == 0)
         {
@@ -242,27 +517,43 @@ public sealed partial class MainWindow : Window
         foreach (var old in panel.Children.Cast<UIElement>().Where(row => !rows.Contains(row)).ToArray()) panel.Children.Remove(old);
         for (var i = 0; i < rows.Length; i++)
         {
+            rows[i].Background = Brushes.Transparent;
             if (i < panel.Children.Count && ReferenceEquals(panel.Children[i], rows[i])) continue;
             panel.Children.Remove(rows[i]); panel.Children.Insert(i, rows[i]);
         }
+        foreach (var row in rows)
+        {
+            if (row.Tag is RowStamp stamp) visibleRows.Add((stamp.Entry, row));
+        }
     }
+
     void Render()
     {
         if (animating || draggingPanel || dialogOpen || menuDepth > 0 || Mouse.LeftButton == MouseButtonState.Pressed)
         { renderPending = true; return; }
         renderPending = false;
-        var fixedItems = store.State.Folders.Where(f => f.Pinned).ToList();
+        visibleRows.Clear();
+        selectedRowIndex = -1;
+        var query = IsFiltering ? filterInput.Text.Trim() : "";
+        bool Matches(FolderEntry f) => query.Length == 0
+            || f.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+            || f.Path.Contains(query, StringComparison.OrdinalIgnoreCase);
+
+        var fixedItems = store.State.Folders.Where(f => f.Pinned && Matches(f)).ToList();
         SynchronizeRows(fixedList, fixedItems);
-        var recent = store.State.Folders.Where(f => !f.Pinned && f.LastUsed != null).OrderByDescending(f => f.LastUsed).Take(10).ToList();
+        var recent = store.State.Folders.Where(f => !f.Pinned && f.LastUsed != null && Matches(f)).OrderByDescending(f => f.LastUsed).Take(10).ToList();
         SynchronizeRows(recentList, recent);
         // A collapsed startup still needs the same content height as an expanded
         // startup. Keep measurement independent of visibility and animation.
         var available = new Size(PanelWidth - 16, double.PositiveInfinity);
         fixedList.Measure(available); recentList.Measure(available);
-        desiredHeight = Math.Max(180, 108 + fixedList.DesiredSize.Height + recentList.DesiredSize.Height);
+        var extra = IsFiltering ? 34 : 0;
+        desiredHeight = Math.Max(180, 108 + extra + fixedList.DesiredSize.Height + recentList.DesiredSize.Height);
         if (IsLoaded && !animating) Place();
     }
+
     UIElement Empty(string title, string text) => new Border { Height = 30, Padding = new Thickness(29, 0, 0, 0), Child = Ui.Text(title, 12, Ui.Muted) };
+
     UIElement FolderRow(FolderEntry item)
     {
         var body = new Grid { MinHeight = 30 }; body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(25) }); body.ColumnDefinitions.Add(new ColumnDefinition());
@@ -274,10 +565,19 @@ public sealed partial class MainWindow : Window
         var button = Ui.Button(body); button.HorizontalContentAlignment = HorizontalAlignment.Stretch; button.Padding = new Thickness(6, 0, 6, 0);
         button.Tag = new RowStamp(item, item.Name, item.Path, item.Pinned);
         button.ToolTip = item.Path; System.Windows.Automation.AutomationProperties.SetName(button, item.Name);
-        button.Click += async (_, _) => await Perform(item, store.State.ActionMode, button, target);
+        button.Click += async (_, _) => { if (IsFiltering) HideFilter(false); await Perform(item, store.State.ActionMode, button, target); };
         button.ContextMenu = new ContextMenu();
-        button.ContextMenuOpening += (_, e) => { e.Handled = true; OpenMenu(BuildFolderMenu(item, target), button); }; return button;
+        button.ContextMenuOpening += (_, e) => { e.Handled = true; _ = OpenFolderMenuAsync(item, button); }; return button;
     }
+
+    async Task OpenFolderMenuAsync(FolderEntry item, FrameworkElement anchor)
+    {
+        var destination = target;
+        try { availableSessions = await Task.Run(() => Services.Sessions(store.Root)).WaitAsync(TimeSpan.FromMilliseconds(250)); }
+        catch { }
+        if (!exiting && !collapsed) OpenMenu(BuildFolderMenu(item, destination), anchor);
+    }
+
     ContextMenu BuildFolderMenu(FolderEntry item, TargetWindow? destination)
     {
         var menu = NewMenu();
@@ -309,11 +609,13 @@ public sealed partial class MainWindow : Window
         AddAction(menu, "从列表移除", () => { store.Hide(item); Render(); Toast("已移除快捷入口，文件夹不受影响"); return Task.CompletedTask; }, glyph: "\uE711");
         return menu;
     }
+
     void MoveItem(FolderEntry item, int direction)
     {
         var pinned = store.State.Folders.Where(f => f.Pinned).ToList(); var index = pinned.IndexOf(item); var next = index + direction; if (next < 0 || next >= pinned.Count) return;
         var other = pinned[next]; var a = store.State.Folders.IndexOf(item); var b = store.State.Folders.IndexOf(other); (store.State.Folders[a], store.State.Folders[b]) = (store.State.Folders[b], store.State.Folders[a]); store.Save(); Render();
     }
+
     ContextMenu NewMenu()
     {
         var menu = new ContextMenu { FontFamily = FontFamily, FontSize = 12, Padding = new Thickness(5) };
@@ -321,11 +623,14 @@ public sealed partial class MainWindow : Window
         menu.Closed += (_, _) => { openMenus.RemoveWhere(m => !m.IsOpen); menuDepth = openMenus.Count; RestartHideTimer(); };
         return menu;
     }
-    void OpenMenu(ContextMenu menu, FrameworkElement anchor) { menu.PlacementTarget = anchor; menu.IsOpen = true; }
+
+    void OpenMenu(ContextMenu menu, FrameworkElement anchor) { CloseAllMenus(); menu.PlacementTarget = anchor; menu.IsOpen = true; }
+
     static void AddAction(ContextMenu menu, string name, Func<Task> action, bool enabled = true, string? glyph = null)
     {
         var entry = new MenuItem { Header = name, IsEnabled = enabled, Padding = new Thickness(10, 6, 10, 6) }; if (glyph != null) entry.Icon = Ui.Icon(glyph, 14); entry.Click += async (_, _) => await action(); menu.Items.Add(entry);
     }
+
     async Task Perform(FolderEntry item, string action, FrameworkElement? anchor, TargetWindow? destination)
     {
         if (performing) { Toast("正在处理，请稍候再试"); return; }
@@ -344,11 +649,42 @@ public sealed partial class MainWindow : Window
                     if (session != null && Native.GetForegroundWindow() == destination.Handle)
                     {
                         await Services.SwitchSession(store.Root, session, item.Path, destination);
-                        store.Visit(item.Path, "PowerShell"); Render(); return;
+                        store.Visit(item.Path, "PowerShell"); Render(); Toast("已切换 PowerShell 目录");
+                        if (!store.State.KeepOpen) Collapse();
+                        return;
                     }
                     automaticFocus = await AutoTarget.Observe(destination);
                     if (automaticFocus.Kind != InputKind.Codex) { OpenMenu(BuildFolderMenu(item, destination), anchor ?? surface); return; }
                     action = "insert";
+                }
+                else if (destination?.IsFileDialog == true)
+                {
+                    if (await Services.NavigateFileDialog(destination.Handle, item.Path))
+                    {
+                        store.Visit(item.Path, "文件对话框"); Render(); Toast("已切换文件对话框目录");
+                        if (!store.State.KeepOpen) Collapse();
+                        return;
+                    }
+                    automaticFocus = await AutoTarget.Observe(destination);
+                    action = automaticFocus.Kind == InputKind.TextBox ? "insert" : "explorer";
+                }
+                else if (destination?.IsExplorer == true)
+                {
+                    automaticFocus = await AutoTarget.Observe(destination);
+                    if (automaticFocus.Kind == InputKind.TextBox)
+                    {
+                        action = "insert";
+                    }
+                    else if (await Services.NavigateExplorer(destination.Handle, item.Path))
+                    {
+                        store.Visit(item.Path, "资源管理器"); Render(); Toast("已切换资源管理器目录");
+                        if (!store.State.KeepOpen) Collapse();
+                        return;
+                    }
+                    else
+                    {
+                        action = "explorer";
+                    }
                 }
                 else if (destination != null)
                 {
@@ -367,19 +703,23 @@ public sealed partial class MainWindow : Window
                 if (exiting) return;
                 now = Native.GetForegroundWindow();
                 if (now != destination.Handle && now != handle) throw new InvalidOperationException("目标已变化，未插入；路径已复制。");
+                var switchedFocus = false;
                 if (now != destination.Handle)
                 {
                     Native.SetForegroundWindow(destination.Handle);
-                    await Task.Delay(90);
+                    await Task.Delay(50);
+                    switchedFocus = true;
                 }
-                if (automaticFocus != null)
+                if (automaticFocus != null && switchedFocus)
                 {
                     var confirmed = await AutoTarget.Observe(destination);
                     if (confirmed.Kind != automaticFocus.Kind || confirmed.FocusId != automaticFocus.FocusId || confirmed.Kind == InputKind.Unknown)
                         throw new InvalidOperationException("输入焦点已变化，未自动插入；路径已复制。");
                 }
                 Native.Paste(destination);
-                Toast("已发送路径粘贴，不回车 · 剪贴板保留该路径"); return;
+                Toast("已粘贴路径（不回车）");
+                if (!store.State.KeepOpen) Collapse();
+                return;
             }
             var exists = await Task.Run(() => Directory.Exists(item.Path)).WaitAsync(TimeSpan.FromSeconds(3));
             if (exiting) return;
@@ -392,12 +732,14 @@ public sealed partial class MainWindow : Window
                 using var launched = Process.Start(info);
                 if (launched == null) throw new IOException("系统未返回启动结果。");
             });
-            store.Visit(item.Path, action == "terminal" ? "终端打开请求" : "目录打开请求"); Render(); Toast(action == "terminal" ? "已请求在新终端中打开" : "已请求打开目录");
+            store.Visit(item.Path, action == "terminal" ? "终端打开请求" : "目录打开请求"); Render(); Toast(action == "terminal" ? "已在新终端中打开" : "已打开目录");
+            if (!store.State.KeepOpen) Collapse();
         }
         catch (TimeoutException ex) { Toast(ex.Message, true); }
         catch (Exception ex) { Toast(ex.Message, true); }
         finally { performing = false; RestartHideTimer(); }
     }
+
     async Task SwitchSelectedSession(ShellSession session, FolderEntry item)
     {
         if (performing) { Toast("正在处理，请稍候再试"); return; }
@@ -407,10 +749,12 @@ public sealed partial class MainWindow : Window
             await Services.SwitchSession(store.Root, session, item.Path);
             if (exiting) return;
             store.Visit(item.Path, "PowerShell"); Render(); Toast("已切换所选 PowerShell 会话");
+            if (!store.State.KeepOpen) Collapse();
         }
         catch (Exception ex) { Toast(ex.Message, true); }
         finally { performing = false; RestartHideTimer(); }
     }
+
     async Task Copy(string path)
     {
         if (performing) { Toast("正在处理，请稍候再试"); return; }
@@ -420,35 +764,46 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { Toast(ex.Message, true); }
         finally { performing = false; RestartHideTimer(); }
     }
-    void TrackTarget()
-    {
-        if (dialogOpen || menuDepth > 0) return;
-        var currentForeground = Native.GetForegroundWindow();
-        if (currentForeground != previousForeground)
-        {
-            previousForeground = currentForeground;
-            if (collapsed && !animating) ShowEdgeWindow();
-        }
-        var foreground = Native.ReadTarget(); if (foreground != null) target = foreground;
-    }
+
     void ShowModeMenu(FrameworkElement anchor)
     {
         var menu = NewMenu();
         foreach (var option in new[] { ("auto", "自动识别：切换目录 / 插入 / 打开"), ("explorer", "始终用资源管理器打开"), ("terminal", "始终在新终端标签打开"), ("insert", "始终插入路径，不回车") })
         {
-            var (mode, label) = option; var entry = new MenuItem { Header = label, IsCheckable = true, IsChecked = store.State.ActionMode == mode }; entry.Click += (_, _) => { store.State.ActionMode = mode; store.Save(); TrackTarget(); }; menu.Items.Add(entry);
+            var (mode, label) = option; var entry = new MenuItem { Header = label, IsCheckable = true, IsChecked = store.State.ActionMode == mode }; entry.Click += (_, _) => { store.State.ActionMode = mode; store.Save(); RefreshTargetTitle(); }; menu.Items.Add(entry);
         }
         OpenMenu(menu, anchor);
     }
-    async Task CollectRecent()
+
+    async Task CollectExplorerRecent()
+    {
+        if (exiting || !store.State.RecordRecent) return;
+        try
+        {
+            if (explorerRead == null || explorerRead.IsCompleted) explorerRead = Services.ExplorerFolders();
+            var folders = await explorerRead.WaitAsync(TimeSpan.FromSeconds(2));
+            if (exiting) return;
+            var discovered = folders.Where(path => !explorerSeen.Contains(path)).ToList();
+            explorerSeen = new(folders, StringComparer.OrdinalIgnoreCase);
+            if (discovered.Count == 0) return;
+            var changed = false;
+            using (store.BatchUpdates())
+            {
+                foreach (var path in discovered) changed |= store.Visit(path, "资源管理器 · 发现");
+            }
+            if (changed) { renderPending = true; TryRenderPending(); }
+        }
+        catch { }
+    }
+
+    async Task CollectRecent(bool includeExplorer = false)
     {
         if (polling || exiting || animating) return; polling = true; var changed = false;
         try
         {
             activityRead ??= Task.Run(() => activityReader.Read(store.Root));
-            if (sessionRead == null || sessionRead.IsCompleted) sessionRead = Task.Run(() => Services.Sessions(store.Root));
             var discovered = new List<string>();
-            if (store.State.RecordRecent)
+            if (includeExplorer && store.State.RecordRecent)
             {
                 if (explorerRead == null || explorerRead.IsCompleted) explorerRead = Services.ExplorerFolders();
                 try
@@ -461,7 +816,6 @@ public sealed partial class MainWindow : Window
             }
             var activities = await activityRead.WaitAsync(TimeSpan.FromSeconds(2));
             activityRead = null;
-            try { availableSessions = await sessionRead.WaitAsync(TimeSpan.FromMilliseconds(100)); } catch { }
             if (exiting) return;
             using (store.BatchUpdates())
             {
@@ -473,36 +827,82 @@ public sealed partial class MainWindow : Window
         catch { if (activityRead?.IsCompleted == true) activityRead = null; /* Retry optional sources on the next poll. */ }
         finally { polling = false; }
     }
+
     void EnableEditing() { Native.NoActivate(this, false); Activate(); Native.SetForegroundWindow(handle); }
-    void WithDialog(Action show)
+
+    void OpenModelessDialog(Func<DockDialog> create)
     {
-        dialogOpen = true; hideTimer.Stop(); EnableEditing();
-        try { show(); } finally { dialogOpen = false; Native.NoActivate(this, true); Render(); RestartHideTimer(); }
+        CloseAllMenus();
+        if (activeDialog != null) { activeDialog.Close(); activeDialog = null; }
+        if (collapsed || animating) { StartTransition(true, false); Show(); }
+        dialogOpen = true;
+        hideTimer.Stop();
+        var dialog = create();
+        activeDialog = dialog;
+        dialog.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(activeDialog, dialog)) activeDialog = null;
+            dialogOpen = false;
+            Native.NoActivate(this, true);
+            Render();
+            RestartHideTimer();
+        };
+        dialog.Show();
+        dialog.Activate();
     }
+
     void EditFolder(FolderEntry item)
     {
-        WithDialog(() =>
+        OpenModelessDialog(() =>
         {
-            var dialog = new DockDialog(this, "编辑目录", "", height: 310);
-            dialog.Body.Children.Add(Ui.Text("显示名称", 12, Ui.Muted)); var name = Ui.Input(item.Name); name.Margin = new Thickness(0, 7, 0, 16); dialog.Body.Children.Add(name);
-            dialog.Body.Children.Add(Ui.Text("完整路径", 12, Ui.Muted)); var path = Ui.Input(item.Path); path.Margin = new Thickness(0, 7, 0, 20); dialog.Body.Children.Add(path);
-            var save = Ui.Button("保存修改", true); save.Click += (_, _) => { try { var normalized = DockStore.Normalize(path.Text); if (store.State.Folders.Any(f => f.Id != item.Id && string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase))) throw new InvalidOperationException("这个目录已经在列表中。"); item.Path = normalized; item.Name = string.IsNullOrWhiteSpace(name.Text) ? DockStore.DefaultName(normalized) : name.Text.Trim(); store.Save(); dialog.Close(); } catch (Exception ex) { Ui.Message(dialog, ex.Message); } }; dialog.Body.Children.Add(save); dialog.ShowDialog();
+            var dialog = new DockDialog(this, "编辑目录", "", height: 300);
+            dialog.Body.Children.Add(Ui.Text("显示名称", 12, Ui.Muted));
+            var name = Ui.Input(item.Name); name.Margin = new Thickness(0, 7, 0, 14); dialog.Body.Children.Add(name);
+            dialog.Body.Children.Add(Ui.Text("完整路径", 12, Ui.Muted));
+            var path = Ui.Input(item.Path); path.Margin = new Thickness(0, 7, 0, 18); dialog.Body.Children.Add(path);
+            void Commit()
+            {
+                try
+                {
+                    var normalized = DockStore.Normalize(path.Text);
+                    if (store.State.Folders.Any(f => f.Id != item.Id && string.Equals(f.Path, normalized, StringComparison.OrdinalIgnoreCase)))
+                        throw new InvalidOperationException("这个目录已经在列表中。");
+                    item.Path = normalized;
+                    item.Name = string.IsNullOrWhiteSpace(name.Text) ? DockStore.DefaultName(normalized) : name.Text.Trim();
+                    store.Save();
+                    dialog.Close();
+                }
+                catch (Exception ex) { Ui.Message(dialog, ex.Message); }
+            }
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            var cancel = Ui.Button("取消"); cancel.Margin = new Thickness(0, 0, 8, 0); cancel.Padding = new Thickness(14, 6, 14, 6);
+            cancel.Click += (_, _) => dialog.Close();
+            var save = Ui.Button("保存修改", true); save.Padding = new Thickness(14, 6, 14, 6);
+            save.Click += (_, _) => Commit();
+            actions.Children.Add(cancel); actions.Children.Add(save);
+            dialog.Body.Children.Add(actions);
+            dialog.PreviewKeyDown += (_, e) => { if (e.Key == Key.Enter) { Commit(); e.Handled = true; } };
+            dialog.Loaded += (_, _) => { name.Focus(); name.SelectAll(); };
+            return dialog;
         });
     }
+
     void SetDialogFollow(bool enabled)
     {
         if (enabled) dialogFollow ??= new DialogFollow(action => Dispatcher.BeginInvoke(action));
         else { dialogFollow?.Dispose(); dialogFollow = null; }
     }
-    void ShowSettings() => WithDialog(() => CreateSettingsDialog().ShowDialog());
+
+    void ShowSettings() => OpenModelessDialog(CreateSettingsDialog);
+
     internal DockDialog CreateSettingsDialog()
     {
-        var dialog = new DockDialog(this, "设置", "", 400, 400);
+        var dialog = new DockDialog(this, "设置", "", 400, 420);
         dialog.SizeToContent = SizeToContent.Height;
         dialog.MaxHeight = Math.Max(300, Forms.Screen.FromHandle(handle).WorkingArea.Height / VisualTreeHelper.GetDpi(this).DpiScaleY - 40);
         void Section(string title, bool separated = false)
         {
-            if (separated) dialog.Body.Children.Add(new Border { Height = 1, Background = Ui.Line, Margin = new Thickness(0, 12, 0, 16) });
+            if (separated) dialog.Body.Children.Add(new Border { Height = 1, Background = Ui.Line, Margin = new Thickness(0, 12, 0, 14) });
             var heading = Ui.Text(title, Ui.ExplorerFontSize + 1, Ui.Muted);
             heading.Margin = new Thickness(0, 0, 0, 8); dialog.Body.Children.Add(heading);
         }
@@ -520,14 +920,23 @@ public sealed partial class MainWindow : Window
             if (description != null) Description(description);
         }
         Toggle("固定面板", store.State.KeepOpen, v => { store.State.KeepOpen = v; UpdatePin(); });
+        Toggle("启用展开/收起动画", store.State.EnableAnimations, v => store.State.EnableAnimations = v, "关闭后面板将无延迟瞬间展开和收起。");
         Toggle("记录最近目录", store.State.RecordRecent, v => store.State.RecordRecent = v, "记录资源管理器、PowerShell 和 PathDock 中使用的目录。");
-        var follow = new CheckBox { Content = "文件对话框跟随资源管理器", IsChecked = store.State.FollowFileDialogs, IsEnabled = !preview,
-            Margin = new Thickness(2, 5, 0, 3), FontSize = Ui.ExplorerFontSize,
-            ToolTip = "从文件对话框切换到资源管理器，再返回时，自动进入刚刚浏览的目录。适用于支持的 Windows 标准文件对话框。" };
-        follow.Click += (_, _) => {
+        var follow = new CheckBox
+        {
+            Content = "文件对话框跟随资源管理器",
+            IsChecked = store.State.FollowFileDialogs,
+            IsEnabled = !preview,
+            Margin = new Thickness(2, 5, 0, 3),
+            FontSize = Ui.ExplorerFontSize,
+            ToolTip = "在资源管理器浏览目录后，打开或返回 Windows 标准文件对话框时自动切换到该目录。"
+        };
+        follow.Click += (_, _) =>
+        {
             var previous = store.State.FollowFileDialogs;
             try { SetDialogFollow(follow.IsChecked == true); store.State.FollowFileDialogs = follow.IsChecked == true; store.Save(); }
-            catch (Exception ex) {
+            catch (Exception ex)
+            {
                 store.State.FollowFileDialogs = previous;
                 SetDialogFollow(previous);
                 follow.IsChecked = previous;
@@ -535,7 +944,27 @@ public sealed partial class MainWindow : Window
             }
         };
         dialog.Body.Children.Add(follow);
-        Description("返回文件对话框时，自动切换到刚浏览的目录。");
+        Description("在资源管理器浏览后，打开或返回文件对话框时自动进入该目录。");
+
+        if (store.State.FloatingPanel || store.State.HiddenRecent.Count > 0)
+        {
+            var quickActions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 6, 0, 2) };
+            if (store.State.FloatingPanel)
+            {
+                var redock = Ui.Button("恢复贴边停靠");
+                redock.Margin = new Thickness(0, 0, 8, 0);
+                redock.Click += (_, _) => { store.State.FloatingPanel = false; store.Save(); Place(); redock.IsEnabled = false; Toast("已恢复贴边停靠"); };
+                quickActions.Children.Add(redock);
+            }
+            if (store.State.HiddenRecent.Count > 0)
+            {
+                var restoreHidden = Ui.Button($"恢复已隐藏记录 ({store.State.HiddenRecent.Count})");
+                restoreHidden.Click += (_, _) => { store.State.HiddenRecent.Clear(); store.Save(); restoreHidden.IsEnabled = false; Toast("已清空隐藏列表"); };
+                quickActions.Children.Add(restoreHidden);
+            }
+            dialog.Body.Children.Add(quickActions);
+        }
+
         var installed = File.Exists(Path.Combine(store.Root, "integration.json"));
         Section("PowerShell", true);
         var integrationBody = new StackPanel { Margin = new Thickness(2, 0, 0, 0) };
@@ -558,27 +987,52 @@ public sealed partial class MainWindow : Window
         dialog.Body.Children.Add(integrationBody);
         return dialog;
     }
+
     void UpdatePin() { if (pin != null) { pin.Background = store.State.KeepOpen ? Ui.PressBackground : Brushes.Transparent; pin.ToolTip = store.State.KeepOpen ? "取消固定面板" : "固定面板"; } }
-    void Toast(string message, bool error = false) { if (!error) return; status.Text = message; status.Visibility = Visibility.Visible; status.Foreground = error ? Ui.Brush("#B56847") : Ui.Accent; toastTimer.Stop(); toastTimer.Start(); }
+
+    void Toast(string message, bool error = false)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return;
+        status.Text = message;
+        status.Visibility = Visibility.Visible;
+        status.Foreground = error ? Ui.Brush("#B56847") : Ui.Accent;
+        toastTimer.Stop();
+        toastTimer.Interval = TimeSpan.FromSeconds(error ? 4 : 2.2);
+        toastTimer.Start();
+    }
+
     void DragOverFolder(object sender, DragEventArgs e) { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; }
+
     async void DropFolder(object sender, DragEventArgs e)
     {
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
         try { var valid = await Task.Run(() => paths.Where(Directory.Exists).ToArray()).WaitAsync(TimeSpan.FromSeconds(3)); using (store.BatchUpdates()) foreach (var path in valid) store.AddPinned(path); if (collapsed) Expand(); Render(); Toast($"已添加 {valid.Length} 个目录"); }
         catch (Exception ex) { Toast(ex.Message, true); }
     }
+
     void Collapse()
     {
         // Closed fires after the system menu fade animation. IsOpen already
         // reflects the user's selection, so do not block on that delayed event.
         openMenus.RemoveWhere(menu => !menu.IsOpen); menuDepth = openMenus.Count;
         if (dialogOpen || menuDepth > 0 || collapsed && !animating) return;
+        if (IsFiltering) HideFilter(false);
+        targetTimer.Stop();
         Keyboard.ClearFocus(); Native.NoActivate(this, true); StartTransition(false);
     }
+
     void Expand()
     {
         if (!collapsed && !animating) return;
-        if (!animating) { folderScroll.ScrollToTop(); collapsed = false; Place(); }
+        if (!animating)
+        {
+            expandedForeground = Native.GetForegroundWindow();
+            folderScroll.ScrollToTop();
+            collapsed = false;
+            Place();
+            targetTimer.Start();
+            if (!preview) _ = CollectRecent(includeExplorer: true);
+        }
         StartTransition(true);
         if (islandActive) return;
         Show();
@@ -586,12 +1040,13 @@ public sealed partial class MainWindow : Window
         Native.KeepAbove(handle);
         if (openingHandleCover) edgeWindow?.KeepOpeningCover();
     }
+
     void StartTransition(bool expand, bool? animate = null)
     {
-        outsideHideTimer.Stop();
         hideTimer.Stop();
         var destination = expand ? 1d : 0d;
         if (animating && transitionTo == destination) return;
+        var shouldAnimate = animate ?? (SystemParameters.ClientAreaAnimation && store.State.EnableAnimations);
         transitionVelocity = animating ? motionVelocity : 0;
         openingHandleCover = expand && edgeWindow?.IsVisible == true;
         if (openingHandleCover) edgeWindow!.SuspendInput();
@@ -616,11 +1071,11 @@ public sealed partial class MainWindow : Window
         // then uses an already-painted window rather than showing a fresh HWND.
         if (!expand)
         {
-            if (animate ?? SystemParameters.ClientAreaAnimation) EnsureEdgeWindow().WarmBehind(handle, store.State.Side);
+            if (shouldAnimate) EnsureEdgeWindow().WarmBehind(handle, store.State.Side);
             else EnsureEdgeWindow().PrepareAt(handle, store.State.Side);
         }
         CompositionTarget.Rendering -= AnimateDock;
-        if (!(animate ?? SystemParameters.ClientAreaAnimation))
+        if (!shouldAnimate)
         {
             islandWindow?.Cancel(); islandActive = false; islandCovered = false;
             reveal = destination; CompleteTransition(); return;
@@ -632,6 +1087,7 @@ public sealed partial class MainWindow : Window
         if (!islandActive) { PositionTransition(); UpdateDockRegion(); if (floatingTransition) edgeWindow?.TrackBehind(); }
         CompositionTarget.Rendering += AnimateDock;
     }
+
     void PositionTransition()
     {
         if (!floatingTransition) return;
@@ -642,8 +1098,10 @@ public sealed partial class MainWindow : Window
         if (lastTransitionPlacement != placement && Native.PositionDockWindow(handle, placement.Item1, placement.Item2, placement.Item3, placement.Item4))
             lastTransitionPlacement = placement;
     }
+
     partial void BeginAnimationFrame();
     partial void EndAnimationFrame();
+
     void AnimateDock(object? sender, EventArgs e)
     {
         if (!animating) return;
@@ -686,6 +1144,7 @@ public sealed partial class MainWindow : Window
         }
         finally { EndAnimationFrame(); }
     }
+
     void CompleteTransition()
     {
         var finishingIsland = islandActive ? islandWindow : null;
@@ -700,8 +1159,10 @@ public sealed partial class MainWindow : Window
         finishingIsland?.CompleteHandoff();
         if (!collapsed) RestartHideTimer();
     }
+
     EdgeWindow EnsureEdgeWindow() => edgeWindow ??= new EdgeWindow(Expand,
         (x, y) => { store.State.FloatingPanel = false; DockAt(x, y); });
+
     void ShowEdgeWindow()
     {
         if (exiting || animating || !collapsed) return;
@@ -710,6 +1171,7 @@ public sealed partial class MainWindow : Window
         // Restore the retained main HWND only after it is no longer visible.
         UpdateDockRegion();
     }
+
     void UpdateDockRegion()
     {
         if (islandActive) return;
@@ -755,6 +1217,7 @@ public sealed partial class MainWindow : Window
             (int)Math.Round((parked ? EdgeHandle.ShortExtent : 20) * dpi.DpiScaleX),
             null, dpi.DpiScaleX));
     }
+
     void ApplyDockRegion(DockRegionStamp region)
     {
         if (lastDockRegion == region) return;
@@ -762,6 +1225,7 @@ public sealed partial class MainWindow : Window
             region.X, region.Y, region.Width, region.Height, region.Radius, region.Cutout, region.Scale);
         if (applied) lastDockRegion = region;
     }
+
     void Place()
     {
         if (animating || draggingPanel) return;
@@ -785,12 +1249,14 @@ public sealed partial class MainWindow : Window
         UpdateDockRegion();
         if (collapsed && !animating && IsLoaded) ShowEdgeWindow();
     }
+
     void SavePanelPosition()
     {
         var bounds = Native.WindowBounds(handle);
         store.State.FloatingPanel = true; store.State.PanelX = bounds.Left; store.State.PanelY = bounds.Top;
         DockAt((bounds.Left + bounds.Right) / 2, (bounds.Top + bounds.Bottom) / 2);
     }
+
     void DockAt(int x, int y)
     {
         var screen = Forms.Screen.FromPoint(new System.Drawing.Point(x, y)); var area = screen.WorkingArea;
@@ -803,11 +1269,13 @@ public sealed partial class MainWindow : Window
         store.State.VerticalRatio = Math.Clamp((y - area.Top - height / 2) / Math.Max(1, area.Height - height), 0, 1);
         store.Save(); Place();
     }
+
     internal static string NearestSide(System.Drawing.Rectangle area, int x, int y)
     {
         var distances = new[] { Math.Abs(x - area.Left), Math.Abs(x - area.Right), Math.Abs(y - area.Top), Math.Abs(y - area.Bottom) };
         return new[] { "left", "right", "top", "bottom" }[Array.IndexOf(distances, distances.Min())];
     }
+
     void CreateTray()
     {
         var icon = AppIcon.TrayIcon();
@@ -830,7 +1298,7 @@ public sealed partial class MainWindow : Window
             finally { startup.Checked = StartupRegistration.IsEnabled; }
         });
         menu.Items.Add(startup);
-        menu.Items.Add("设置", null, (_, _) => Dispatcher.Invoke(() => { Expand(); ShowSettings(); }));
+        menu.Items.Add("设置", null, (_, _) => Dispatcher.Invoke(ShowSettings));
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("退出", null, (_, _) => Dispatcher.Invoke(Close));
         foreach (Forms.ToolStripItem item in menu.Items)

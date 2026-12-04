@@ -7,6 +7,8 @@ namespace PathDock;
 
 internal static class Program
 {
+    internal const string ActivateEventName = "Local\\PathDock.Activate";
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -20,7 +22,18 @@ internal static class Program
         using var instance = new Mutex(true, "Local\\PathDock.App", out var created);
         if (!created)
         {
-            if (!startup) MessageBox.Show("PathDock 已在运行。点击边缘按钮，或按 Ctrl + Alt + 空格展开。", "PathDock");
+            if (!startup)
+            {
+                try
+                {
+                    using var wake = EventWaitHandle.OpenExisting(ActivateEventName);
+                    wake.Set();
+                }
+                catch
+                {
+                    MessageBox.Show("PathDock 已在运行。点击边缘按钮，或按 Ctrl + Alt + 空格展开。", "PathDock");
+                }
+            }
             return 0;
         }
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };

@@ -25,6 +25,7 @@ public sealed class DockState
     public bool KeepOpen { get; set; }
     public bool RecordRecent { get; set; } = true;
     public bool FollowFileDialogs { get; set; }
+    public bool EnableAnimations { get; set; } = true;
     public string Side { get; set; } = "right";
     public string ActionMode { get; set; } = "auto";
     public double ScreenX { get; set; }

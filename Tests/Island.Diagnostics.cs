@@ -39,12 +39,12 @@ public sealed partial class MainWindow
             var island = islandWindow ?? throw new InvalidOperationException("Snapshot transition did not start.");
             var maskedRegion = Native.DockRegionState(new System.Windows.Interop.WindowInteropHelper(island).Handle);
             retainedSurfaceSuppressed &= island.HasPresented || maskedRegion.Width == 0 && maskedRegion.Height == 0;
-            if (side == "right")
-            {
-                var overlayBounds = Native.WindowBounds(new System.Windows.Interop.WindowInteropHelper(island).Handle);
-                var panelBounds = Native.WindowBounds(handle);
-                rightViewportStaysOnPanelScreen &= overlayBounds.Right <= panelBounds.Right;
-            }
+            var overlayBounds = Native.WindowBounds(new System.Windows.Interop.WindowInteropHelper(island).Handle);
+            var panelBounds = Native.WindowBounds(handle);
+            if (side == "right") rightViewportStaysOnPanelScreen &= overlayBounds.Right <= panelBounds.Right;
+            else if (side == "left") rightViewportStaysOnPanelScreen &= overlayBounds.Left >= panelBounds.Left;
+            else if (side == "top") rightViewportStaysOnPanelScreen &= overlayBounds.Top >= panelBounds.Top;
+            else if (side == "bottom") rightViewportStaysOnPanelScreen &= overlayBounds.Bottom <= panelBounds.Bottom;
             var timeout = Stopwatch.StartNew();
             while (!island.HasPresented && timeout.ElapsedMilliseconds < 2000) await Task.Delay(10);
             frozen &= island.SnapshotFrozen;
@@ -62,8 +62,8 @@ public sealed partial class MainWindow
                 var image = new RenderTargetBitmap((int)Math.Round(island.DrawingSurface.ActualWidth * dpi.DpiScaleX),
                     (int)Math.Round(island.DrawingSurface.ActualHeight * dpi.DpiScaleY), 96 * dpi.DpiScaleX, 96 * dpi.DpiScaleY, PixelFormats.Pbgra32);
                 image.Render(island.DrawingSurface); image.Freeze(); images.Add(image);
-                var centre = new Int32Rect((int)Math.Round((IslandWindow.ScenePadding + target.Bounds.X + target.Bounds.Width / 2) * dpi.DpiScaleX),
-                    (int)Math.Round((IslandWindow.ScenePadding + target.Bounds.Y + target.Bounds.Height / 2) * dpi.DpiScaleY), 1, 1);
+                var centre = new Int32Rect((int)Math.Round((island.OffsetX + target.Bounds.X + target.Bounds.Width / 2) * dpi.DpiScaleX),
+                    (int)Math.Round((island.OffsetY + target.Bounds.Y + target.Bounds.Height / 2) * dpi.DpiScaleY), 1, 1);
                 var pixel = new byte[4]; image.CopyPixels(centre, pixel, 4, 0); opaque &= pixel[3] == 255;
                 if (pixel[3] != 255) alphaFailures.Add(new { Screen = screen.DeviceName, Side = side, Reveal = amount, Alpha = pixel[3], Dpi = dpi.DpiScaleX, Bounds = target.Bounds.ToString(), X = centre.X, Y = centre.Y });
                 stableSnapshots &= captures == islandSnapshotCount;
@@ -72,8 +72,8 @@ public sealed partial class MainWindow
             var endpoint = island.Frame.Bounds;
             var endpointDpi = VisualTreeHelper.GetDpi(island.DrawingSurface).DpiScaleX;
             var realCapsule = edgeWindow!.CaptureCapsule();
-            var landing = new CroppedBitmap(images[^1], new Int32Rect((int)Math.Round((IslandWindow.ScenePadding + endpoint.X) * endpointDpi),
-                (int)Math.Round((IslandWindow.ScenePadding + endpoint.Y) * endpointDpi), realCapsule.PixelWidth, realCapsule.PixelHeight));
+            var landing = new CroppedBitmap(images[^1], new Int32Rect((int)Math.Round((island.OffsetX + endpoint.X) * endpointDpi),
+                (int)Math.Round((island.OffsetY + endpoint.Y) * endpointDpi), realCapsule.PixelWidth, realCapsule.PixelHeight));
             var landingPixels = new byte[realCapsule.PixelWidth * realCapsule.PixelHeight * 4];
             var realPixels = new byte[landingPixels.Length];
             landing.CopyPixels(landingPixels, realCapsule.PixelWidth * 4, 0); realCapsule.CopyPixels(realPixels, realCapsule.PixelWidth * 4, 0);

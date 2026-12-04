@@ -72,11 +72,16 @@ try {
       Copy-ReleaseFiles $output $dist
       $oldSymbols=Join-Path $dist 'PathDock.pdb'
       if(Test-Path -LiteralPath $oldSymbols){Remove-Item -LiteralPath $oldSymbols -Force}
-      # Remove files from an older publish flavor (e.g. bundled runtime DLLs).
+      # Remove files and stale folders from an older publish flavor (e.g. bundled runtime DLLs or locale dirs).
       foreach($installedFile in Get-ChildItem -LiteralPath $dist -File -Recurse){
         $relative=[IO.Path]::GetRelativePath($dist,$installedFile.FullName)
         if(-not (Test-Path -LiteralPath (Join-Path $output $relative) -PathType Leaf)){
-          Remove-Item -LiteralPath $installedFile.FullName
+          Remove-Item -LiteralPath $installedFile.FullName -Force
+        }
+      }
+      foreach($installedDir in Get-ChildItem -LiteralPath $dist -Directory -Recurse | Sort-Object { $_.FullName.Length } -Descending){
+        if(@(Get-ChildItem -LiteralPath $installedDir.FullName -Force).Count -eq 0){
+          Remove-Item -LiteralPath $installedDir.FullName -Force
         }
       }
       $process=Start-Process -FilePath $exe -ArgumentList '--startup' -WorkingDirectory $projectRoot -WindowStyle Normal -PassThru

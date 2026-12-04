@@ -42,9 +42,9 @@ public sealed partial class MainWindow
             islandDockPosition = floatingTransition ? dockPosition : islandExpandedPosition;
             islandWindow ??= new IslandWindow();
             islandWindow.Prepare(snapshot, ActualWidth, ActualHeight, scale, store.State.Side);
-            var constrainRight = !floatingTransition && store.State.Side == "right";
-            ConfigureRightEdgeConstraint(ref constrainRight);
-            if (constrainRight) islandWindow.ConstrainRightEdge(islandExpandedPosition.X + ActualWidth * scale);
+            var constrainEdge = !floatingTransition;
+            ConfigureRightEdgeConstraint(ref constrainEdge);
+            if (constrainEdge) islandWindow.ConstrainEdge(store.State.Side, islandExpandedPosition.X + ActualWidth * scale, islandExpandedPosition.Y + ActualHeight * scale);
             islandActive = true; islandCovered = false;
             PresentIslandFrame();
             RecordIslandPreparation(captureMs, Stopwatch.GetElapsedTime(preparationStarted).TotalMilliseconds);

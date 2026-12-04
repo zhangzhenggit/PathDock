@@ -9,7 +9,7 @@ using System.Threading;
 namespace PathDock;
 
 internal sealed record FollowDialog(DialogIdentity Identity, IntPtr Filename, IntPtr AddressToolbar, IntPtr[] AddressWindows, string? AddressLabel);
-internal sealed record FollowDraft(string Filename, IntPtr Focus, int SelectionStart, int SelectionEnd, uint InputTime);
+internal sealed record FollowDraft(string Filename, IntPtr Focus, int SelectionStart, int SelectionEnd);
 
 internal static class DialogFollowNative
 {
@@ -30,7 +30,6 @@ internal static class DialogFollowNative
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int count);
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
-    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref InputInfo info);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
@@ -41,7 +40,6 @@ internal static class DialogFollowNative
     [DllImport("advapi32.dll")] static extern bool GetTokenInformation(IntPtr token, int type, out int value, int size, out int returned);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("oleacc.dll", PreserveSig = false)] static extern void AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object accessible);
-    [StructLayout(LayoutKind.Sequential)] struct InputInfo { internal uint Size, Time; }
     [StructLayout(LayoutKind.Sequential)] struct GuiInfo
     {
         internal uint Size, Flags;
@@ -58,11 +56,6 @@ internal static class DialogFollowNative
     {
         var info = new GuiInfo { Size = (uint)Marshal.SizeOf<GuiInfo>() };
         return GetGUIThreadInfo(GetWindowThreadProcessId(window, out _), ref info) ? info.Focus : IntPtr.Zero;
-    }
-    internal static uint InputTime()
-    {
-        var info = new InputInfo { Size = (uint)Marshal.SizeOf<InputInfo>() };
-        return GetLastInputInfo(ref info) ? info.Time : uint.MaxValue;
     }
     internal static bool InputBusy() => heldInputKeys.Any(key => (GetAsyncKeyState(key) & 0x8000) != 0);
     static List<IntPtr> Children(IntPtr window)
@@ -82,7 +75,7 @@ internal static class DialogFollowNative
         var address = children.FirstOrDefault(h => Class(h) == "ToolbarWindow32" && GetDlgCtrlID(h) == 1001
             && Ancestors(h, window).Contains("Address Band Root"));
         var filename = children.Where(h => Class(h) == "Edit" && IsWindowVisible(h) && GetDlgCtrlID(h) is 1001 or 1148 or 1152 && !AddressEdit(h, window)).ToArray();
-        if (address == IntPtr.Zero || filename.Length > 1) return null;
+        if (address == IntPtr.Zero || filename.Length != 1) return null;
         using var process = Process.GetProcessById(ProcessId(window));
         if (process.Id == Environment.ProcessId || !SameElevation(process)) return null;
         var header = children.Where(h => Ancestors(h, window).Contains("Address Band Root") || Class(h) == "Address Band Root").ToArray();
@@ -121,27 +114,26 @@ internal static class DialogFollowNative
     }
     internal static FollowDraft? Capture(FollowDialog dialog)
     {
-        var inputTime = InputTime();
         var root = new IntPtr(dialog.Identity.Window); var focus = Focus(root);
-        if (focus == IntPtr.Zero || AddressEdit(focus, root) || !Text(dialog.Filename, out var name)) return null;
+        if ((focus != IntPtr.Zero && AddressEdit(focus, root)) || !Text(dialog.Filename, out var name)) return null;
         SendMessageTimeout(dialog.Filename, 0xB0, IntPtr.Zero, IntPtr.Zero, 2, 75, out var selection);
         var packed = selection.ToUInt64();
-        return InputTime() == inputTime ? new(name, focus, (int)(packed & 0xFFFF), (int)((packed >> 16) & 0xFFFF), inputTime) : null;
+        return new(name, focus, (int)(packed & 0xFFFF), (int)((packed >> 16) & 0xFFFF));
     }
-    internal static bool FolderUnchanged(FollowDialog dialog) => dialog.AddressLabel != null && AddressName(dialog.AddressToolbar) == dialog.AddressLabel;
-    internal static bool DraftUnchanged(FollowDialog dialog, FollowDraft draft) => InputTime() == draft.InputTime && Text(dialog.Filename, out var text) && text == draft.Filename;
+    internal static bool FolderUnchanged(FollowDialog dialog) => dialog.AddressLabel == null || AddressName(dialog.AddressToolbar) == dialog.AddressLabel;
+    internal static bool DraftUnchanged(FollowDialog dialog, FollowDraft draft) => Text(dialog.Filename, out var text) && text == draft.Filename;
 
     // Submit a verified folder path through the dialog's native navigation handler.
     // Redraw suppression covers only the filename field while its draft is borrowed.
     internal static bool Navigate(FollowDialog dialog, FollowDraft draft, string path, Func<bool> valid)
     {
         var root = new IntPtr(dialog.Identity.Window);
+        if (LocationMatches(dialog.AddressToolbar, path)) return true;
         var clock = Stopwatch.StartNew();
         var folderText = path.TrimEnd('\\') + "\\";
         var filenameBorrowed = false;
         var redrawSuppressed = false;
-        bool Active() => clock.ElapsedMilliseconds < 850 && valid() && GetForegroundWindow() == root
-            && InputTime() == draft.InputTime && !InputBusy();
+        bool Active() => clock.ElapsedMilliseconds < 950 && valid() && GetForegroundWindow() == root && !InputBusy();
         try
         {
             if (!Active() || !IdentityMatches(dialog) || !FilenameMatches(dialog) || !DraftUnchanged(dialog, draft)) return false;
@@ -158,7 +150,7 @@ internal static class DialogFollowNative
                 if (LocationMatches(dialog.AddressToolbar, path)) return true;
                 Thread.Sleep(10);
             }
-            return false;
+            return LocationMatches(dialog.AddressToolbar, path);
         }
         finally
         {
@@ -177,7 +169,7 @@ internal static class DialogFollowNative
                 }
             }
             if (valid() && GetForegroundWindow() == root && DraftUnchanged(dialog, draft)
-                && IsWindow(draft.Focus) && GetAncestor(draft.Focus, 2) == root)
+                && draft.Focus != IntPtr.Zero && IsWindow(draft.Focus) && GetAncestor(draft.Focus, 2) == root)
             {
                 SendMessageTimeout(root, 0x28, draft.Focus, new IntPtr(1), 2, 75, out _);
                 if (draft.Focus == dialog.Filename)
@@ -185,7 +177,7 @@ internal static class DialogFollowNative
             }
         }
     }
-    static bool LocationMatches(IntPtr toolbar, string path) => AddressName(toolbar) is string name && DialogFollowRules.AddressLabelMatches(name, path);
+    internal static bool LocationMatches(IntPtr toolbar, string path) => AddressName(toolbar) is string name && DialogFollowRules.AddressLabelMatches(name, path);
     static string? AddressName(IntPtr toolbar)
     {
         object? accessible = null;
